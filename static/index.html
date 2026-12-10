@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StudyFlow — Interactive Study Planner</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Animated Ambient Desk Background -->
+  <div class="ambient-canvas" aria-hidden="true">
+    <div class="blob blob-1"></div>
+    <div class="blob blob-2"></div>
+    <div class="blob blob-3"></div>
+    <div class="dot-grid"></div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Mobile backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <!-- Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 6.5A2.5 2.5 0 0 1 4.5 4H12v16H4.5A2.5 2.5 0 0 1 2 17.5z"/>
+            <path d="M22 6.5A2.5 2.5 0 0 0 19.5 4H12v16h7.5a2.5 2.5 0 0 0 2.5-2.5z"/>
+            <path d="M12 8l1.6-2.8L16.5 4"/>
+          </svg>
+        </div>
+        <div style="min-width:0;">
+          <div id="brand-title" class="brand-title">STUDYFLOW</div>
+          <div class="brand-sub">Your Study Universe</div>
+        </div>
+      </div>
+
+      <div id="sidebar-countdown" class="countdown-card"></div>
+
+      <nav class="nav-list" aria-label="Main navigation">
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-icon" data-icon="home"></span>
+          <span>Dashboard</span>
+        </button>
+        <button class="nav-item" data-view="timetable">
+          <span class="nav-icon" data-icon="calendar"></span>
+          <span>Timetable</span>
+        </button>
+        <button class="nav-item" data-view="goals">
+          <span class="nav-icon" data-icon="target"></span>
+          <span>Goals</span>
+          <span id="nav-goals-badge" class="nav-badge"></span>
+        </button>
+        <button class="nav-item" data-view="todos">
+          <span class="nav-icon" data-icon="checkSquare"></span>
+          <span>To-Do List</span>
+          <span id="nav-todos-badge" class="nav-badge"></span>
+        </button>
+        <button class="nav-item" data-view="notes">
+          <span class="nav-icon" data-icon="folder"></span>
+          <span>Notes Vault</span>
+        </button>
+        <button class="nav-item" data-view="syllabus">
+          <span class="nav-icon" data-icon="book"></span>
+          <span>Syllabus &amp; Revision</span>
+        </button>
+        <button class="nav-item" data-view="mocks">
+          <span class="nav-icon" data-icon="award"></span>
+          <span>Test Tracker</span>
+        </button>
+      </nav>
+
+      <!-- Persistent Custom Focus Timer -->
+      <div id="mini-timer" class="mini-timer"></div>
+
+      <div class="sidebar-footer">
+        <button id="btn-guide" class="btn-ghost" title="How to use StudyFlow">
+          <span class="nav-icon" data-icon="compass"></span>
+          <span>Guide</span>
+        </button>
+        <button id="btn-theme" class="btn-ghost" title="Toggle Dark/Light Theme">
+          <span class="nav-icon" data-icon="moon"></span>
+          <span id="theme-label">Dark</span>
+        </button>
+        <button id="btn-settings" class="btn-ghost" title="Settings, Presets &amp; Backup" style="grid-column:span 2;">
+          <span class="nav-icon" data-icon="settings"></span>
+          <span>Customize &amp; Settings</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-menu" class="icon-btn mobile-only" aria-label="Open menu">
+            <span data-icon="menu"></span>
+          </button>
+          <div>
+            <h1 id="page-title" class="page-title">Dashboard</h1>
+            <p id="page-subtitle" class="page-subtitle">Your daily study overview</p>
+          </div>
+        </div>
+        <div class="topbar-actions" id="topbar-actions"></div>
+      </header>
+
+      <main id="view-root" class="view-root"></main>
+    </div>
+  </div>
+
+  <!-- Modal Root -->
+  <div id="modal-root" class="modal-root hidden" role="dialog" aria-modal="true"></div>
+
+  <!-- Toast Stack -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
