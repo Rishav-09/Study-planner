@@ -1626,9 +1626,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.CREATED, row)
 
 
-# Vercel's Python Functions runtime recognizes BaseHTTPRequestHandler subclasses
-# exported under this name as function entrypoints.
-handler = PlannerHandler
+class handler(PlannerHandler):
+    """Vercel's Python Functions entrypoint for the existing HTTP routes."""
 
 
 def run_server(host: str = "0.0.0.0", port: int = 8000) -> None:
