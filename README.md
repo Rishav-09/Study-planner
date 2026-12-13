@@ -28,13 +28,21 @@ python server.py
 
 Open **http://127.0.0.1:8000** in your browser. The printed Network URL is only suitable for unencrypted local access; sign-in from another device requires HTTPS.
 
-### Vercel deployment status
+### Vercel deployment with Supabase
 
-`server.py` exports the existing HTTP handler for Vercel's Python Functions entrypoint. This addresses Vercel's missing-entrypoint build error, but does **not** make this SQLite-based application production-ready on Vercel: function filesystems are read-only apart from temporary storage, and local SQLite databases and uploaded files are not durable or shared across function instances. Do not use a Vercel deployment for persistent accounts/planner data until storage has been migrated to managed persistent services (a hosted database and durable file storage). For the current SQLite design, deploy on a host that provides a persistent disk.
+Vercel Functions cannot persist SQLite files: their filesystem is read-only except for temporary `/tmp` storage, which is not durable or shared between function instances. When `DATABASE_URL` is set, StudyFlow uses Supabase Postgres for auth and per-account planner data, and a private Supabase Storage bucket for note uploads. Without `DATABASE_URL`, local development and persistent-disk hosts continue to use SQLite.
 
-### Deploy with a persistent disk on Render
+1. Create a Supabase project and a **private** Storage bucket named `studyflow-notes`.
+2. In Supabase, open **Connect** and copy the **Transaction pooler** connection string. Set it as `DATABASE_URL`; keep the password encoded exactly as Supabase provides it.
+3. In Vercel **Project Settings → Environment Variables**, set `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_STORAGE_BUCKET=studyflow-notes`, `GOOGLE_CLIENT_ID`, and `APP_BASE_URL`.
+4. Keep `SUPABASE_SERVICE_ROLE_KEY` server-side only. Never put it in frontend JavaScript or commit it to GitHub. SMTP variables are optional unless you need password-reset and support emails.
+5. Redeploy the Vercel project. The app creates its database schemas/tables on first use. Add the deployed HTTPS origin to the Google OAuth client's **Authorized JavaScript origins**.
 
-The repository includes `render.yaml`, which creates a Python web service and mounts a persistent disk at `/var/data`. Planner SQLite files, auth accounts, and note uploads use that disk through `STUDYFLOW_DATA_DIR`. Render's persistent disks require a paid web-service plan and attach to one service instance.
+Supabase's free plan has usage limits and can pause projects after inactivity; check its current [pricing and limits](https://supabase.com/pricing). A newly configured Supabase project does not automatically receive planner data from a local SQLite database. The old Vercel SQLite files were not persistent, so users may need to set up their planner again.
+
+### Alternative: deploy with a persistent disk on Render
+
+The repository includes `render.yaml`, which creates a Python web service and mounts a persistent disk at `/var/data`. Planner SQLite files, auth accounts, and note uploads use that disk through `STUDYFLOW_DATA_DIR`. Render's persistent disks require a paid web-service plan and attach to one service instance. Use the Vercel/Supabase setup above if you need to keep the current Vercel host without paying for a Render disk.
 
 1. In Render, choose **New → Blueprint**, connect this repository, and deploy the `render.yaml` blueprint.
 2. In the new service's **Environment** settings, set `GOOGLE_CLIENT_ID` to your OAuth Web client ID and `APP_BASE_URL` to the exact HTTPS URL Render assigned to the service (for example, `https://studyflow-planner.onrender.com`).
@@ -46,7 +54,7 @@ If Google says the app is in testing, add each allowed Google account under **Go
 
 ### Google sign-in setup
 
-Set `GOOGLE_CLIENT_ID` to your Google OAuth 2.0 **Web application client ID** in the local `.env` file and in the hosted server's environment. On Render, set it in the service's **Environment** settings; on Vercel, it belongs under **Project Settings → Environment Variables** (`.env` is not deployed). Vercel still needs external persistent storage for this app's SQLite data. Do not use an API key or client secret. In Google Cloud Console, add each exact app origin to that client's **Authorized JavaScript origins** (for local use, add `http://localhost:8000` and `http://127.0.0.1:8000` if you use both). Hosted deployments must use HTTPS and authorize the deployed origin as well. If Google reports that the origin is not allowed, the client ID or authorized-origin list does not match the URL you are visiting. Google sign-in from another device on the local network also requires a trusted HTTPS origin; the HTTP LAN URL is not sufficient.
+Set `GOOGLE_CLIENT_ID` to your Google OAuth 2.0 **Web application client ID** in the local `.env` file and in the hosted server's environment. On Render, set it in the service's **Environment** settings; on Vercel, set it under **Project Settings → Environment Variables** (`.env` is not deployed). Do not use an API key or client secret. In Google Cloud Console, add each exact app origin to that client's **Authorized JavaScript origins** (for local use, add `http://localhost:8000` and `http://127.0.0.1:8000` if you use both). Hosted deployments must use HTTPS and authorize the deployed origin as well. If Google reports that the origin is not allowed, the client ID or authorized-origin list does not match the URL you are visiting. Google sign-in from another device on the local network also requires a trusted HTTPS origin; the HTTP LAN URL is not sufficient.
 
 For local Windows use, add `GOOGLE_CLIENT_ID=your-web-client-id.apps.googleusercontent.com` to `.env`, save it, stop the running server, then start StudyFlow again with `.\start_studyflow.ps1`. The launcher clears inherited values for this setting so the saved `.env` value is the one the app uses. The sign-in dialog reports when the setting is missing.
 
@@ -70,6 +78,6 @@ For local development, `APP_BASE_URL` can be `http://127.0.0.1:8000`. `CONTACT_E
 
 On Windows, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\start_studyflow.ps1`. The first run creates a local `.env` file from `.env.example`; open `.env` in VS Code and replace the placeholders. `.env` is ignored by Git and is not committed. Stop any already-running StudyFlow server before starting another instance.
 
-Planner data is stored in SQLite on the server, separated by the Google or email account identity. Email credentials and sessions live in `data/auth.db`; planner data and uploaded notes live in the per-account planner database and upload folder. The first authenticated account claims the existing local planner database and its uploaded notes; later accounts receive separate storage. For a hosted deployment, keep the full `data` directory on persistent storage and back it up; ephemeral hosting disks will not preserve SQLite data across redeploys. The API does not expose planner data anonymously.
+With SQLite mode, email credentials and sessions live in `data/auth.db`, and each account's planner database and uploads are stored separately. In Vercel/Supabase mode, each account gets a separate Postgres schema and uploads are stored under that account's private-bucket prefix. Local SQLite planner data is not automatically copied to Supabase. The API does not expose planner data anonymously.
 
 The dashboard tracks a **timetable streak** only when every scheduled block for a day is checked off, and a separate **focus streak** from days with logged focus sessions. Daily study-time history is retained in SQLite.

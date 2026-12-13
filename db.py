@@ -9,21 +9,20 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
+import database
 from storage import get_data_dir
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = get_data_dir()
 UPLOADS_DIR = DATA_DIR / "uploads"
 DEFAULT_DB_PATH = DATA_DIR / "planner.db"
+_initialized_database_paths: set[Path] = set()
 
 
 @contextmanager
 def get_connection(db_path: Path = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
     """Open a SQLite connection, commit/rollback on exit, and close it."""
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
+    conn = database.connect(db_path)
     try:
         yield conn
         conn.commit()
@@ -36,7 +35,14 @@ def get_connection(db_path: Path = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connecti
 
 def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
     """Create tables if they do not exist and seed initial CDS starter data."""
+    resolved_path = db_path.resolve()
+    if database.postgres_enabled() and resolved_path in _initialized_database_paths:
+        return
     with get_connection(db_path) as conn:
+        if database.postgres_enabled():
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(current_schema())::bigint)"
+            ).fetchone()
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS settings (
@@ -195,7 +201,9 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
             conn.execute("ALTER TABLE study_sessions ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
 
         # Seed default settings & starter data only on a fresh database
-        existing_subjects = conn.execute("SELECT COUNT(*) FROM subjects").fetchone()[0]
+        existing_subjects = conn.execute(
+            "SELECT COUNT(*) AS count FROM subjects"
+        ).fetchone()["count"]
         if existing_subjects == 0:
             _seed_initial_data(conn)
         conn.execute(
@@ -206,6 +214,14 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
         )
         _mark_legacy_sample_sessions(conn)
         _remove_legacy_demo_content(conn)
+    if database.postgres_enabled():
+        _initialized_database_paths.add(resolved_path)
+
+
+def is_initialized(db_path: Path) -> bool:
+    if database.postgres_enabled():
+        return db_path.resolve() in _initialized_database_paths
+    return db_path.is_file()
 
 
 def _mark_legacy_sample_sessions(conn: sqlite3.Connection) -> None:
@@ -464,11 +480,11 @@ def _seed_initial_data(conn: sqlite3.Connection, preset: str = "general") -> Non
         )
 
     # Always create a Welcome / Start Here folder + user guide note + subject folders
-    conn.execute(
+    folder_cursor = conn.execute(
         "INSERT INTO note_folders (name, parent_id, color, created_at) VALUES (?, NULL, ?, ?)",
         ("Start Here — Guide", "#4f46e5", now_iso),
     )
-    guide_folder_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    guide_folder_id = folder_cursor.lastrowid
     conn.execute(
         """
         INSERT INTO notes_items (

@@ -26,7 +26,9 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import auth
+import database
 import db
+import file_storage
 from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2 import id_token
@@ -410,6 +412,16 @@ class PlannerHandler(BaseHTTPRequestHandler):
             return configured
         return f"http://127.0.0.1:{self.server_port}"
 
+    def _require_auth_database(self) -> bool:
+        if os.environ.get("VERCEL") == "1" and not database.postgres_enabled():
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "Configure DATABASE_URL for this Vercel deployment before signing in.",
+                "database_not_configured",
+            )
+            return False
+        return True
+
     def _verify_id_token(self, token: str, audience: str) -> dict[str, Any]:
         return verify_google_id_token(token, audience)
 
@@ -427,6 +439,14 @@ class PlannerHandler(BaseHTTPRequestHandler):
     def _user_storage(self, subject: str) -> tuple[Path, Path]:
         owner_hash = hashlib.sha256(subject.encode("utf-8")).hexdigest()
         legacy_path = Path(self.db_path)
+        if database.postgres_enabled():
+            user_dir = legacy_path.parent / "users" / owner_hash
+            user_db = user_dir / "planner.db"
+            with _user_storage_lock:
+                if not db.is_initialized(user_db):
+                    db.init_db(user_db)
+            return user_db, user_dir / "uploads"
+
         with db.get_connection(legacy_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT value FROM settings WHERE key = 'auth_owner_hash'").fetchone()
@@ -613,14 +633,20 @@ class PlannerHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.NOT_FOUND, "File note not found")
             return
 
-        target = (self.uploads_dir / row["stored_name"]).resolve()
-        if not str(target).startswith(str(self.uploads_dir.resolve())) or not target.is_file():
-            self._send_error_json(HTTPStatus.NOT_FOUND, "Stored file missing on disk")
+        try:
+            data = file_storage.read_upload(
+                row["stored_name"], self.uploads_dir, self.db_path
+            )
+        except FileNotFoundError:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "Stored file is missing")
+            return
+        except RuntimeError:
+            logging.exception("Could not read an uploaded note file")
+            self._send_error_json(HTTPStatus.BAD_GATEWAY, "File storage is unavailable")
             return
 
         params = parse_qs(query)
         disp_type = "attachment" if params.get("download") == ["1"] else "inline"
-        data = target.read_bytes()
         safe_name = row["file_name"].replace('"', "")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", row["mime_type"] or "application/octet-stream")
@@ -628,6 +654,17 @@ class PlannerHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def _delete_stored_upload(self, stored_name: str) -> bool:
+        try:
+            file_storage.delete_upload(
+                stored_name, self.uploads_dir, self.db_path
+            )
+        except RuntimeError:
+            logging.exception("Could not delete an uploaded note file")
+            self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "File storage is unavailable")
+            return False
+        return True
 
     # ----------------------------------------------------------------- POST --
     def do_POST(self) -> None:  # noqa: N802
@@ -645,6 +682,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/login":
+            if not self._require_auth_database():
+                return
             body = self._read_json_body(MAX_AUTH_BODY_BYTES)
             if body is None:
                 return
@@ -669,6 +708,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
             "/api/auth/link-google",
             "/api/auth/link-email-password",
         }:
+            if not self._require_auth_database():
+                return
             remote_address = self._rate_limit_remote_address()
             if not allow_auth_attempt(remote_address, path, limit=5):
                 self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "Too many attempts. Please wait and try again.")
@@ -727,10 +768,13 @@ class PlannerHandler(BaseHTTPRequestHandler):
             if local_today is None:
                 self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid local date")
                 return
-            if self.uploads_dir.is_dir():
-                for f in self.uploads_dir.iterdir():
-                    if f.is_file():
-                        f.unlink(missing_ok=True)
+            with db.get_connection(self.db_path) as conn:
+                stored_files = conn.execute(
+                    "SELECT stored_name FROM notes_items WHERE item_type = 'file' AND stored_name != ''"
+                ).fetchall()
+            for stored_file in stored_files:
+                if not self._delete_stored_upload(stored_file["stored_name"]):
+                    return
             db.apply_preset(preset, self.db_path)
             self._handle_bootstrap(local_today)
         else:
@@ -1088,7 +1132,9 @@ class PlannerHandler(BaseHTTPRequestHandler):
             return
         try:
             with db.get_connection(self.db_path) as conn:
-                max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM subjects").fetchone()[0]
+                max_order = conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM subjects"
+                ).fetchone()["max_order"]
                 cur = conn.execute(
                     "INSERT INTO subjects (name, color, bg_tint, sort_order) VALUES (?, ?, ?, ?)",
                     (name, color, bg_tint, max_order + 1),
@@ -1104,7 +1150,9 @@ class PlannerHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.BAD_REQUEST, "Slot label is required")
             return
         with db.get_connection(self.db_path) as conn:
-            max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM timetable_slots").fetchone()[0]
+            max_order = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM timetable_slots"
+            ).fetchone()["max_order"]
             cur = conn.execute(
                 "INSERT INTO timetable_slots (label, sort_order) VALUES (?, ?)",
                 (label, max_order + 1),
@@ -1314,9 +1362,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
                 to_delete,
             ).fetchall()
             for fr in file_rows:
-                fpath = self.uploads_dir / fr["stored_name"]
-                if fpath.is_file():
-                    fpath.unlink(missing_ok=True)
+                if not self._delete_stored_upload(fr["stored_name"]):
+                    return
 
             conn.execute("DELETE FROM note_folders WHERE id = ?", (folder_id,))
         self._send_json(HTTPStatus.OK, {"ok": True})
@@ -1376,8 +1423,14 @@ class PlannerHandler(BaseHTTPRequestHandler):
 
         orig_name = sanitize_filename(upload["filename"])
         stored_name = f"{uuid.uuid4().hex}_{orig_name}"
-        self.uploads_dir.mkdir(parents=True, exist_ok=True)
-        (self.uploads_dir / stored_name).write_bytes(upload["data"])
+        try:
+            file_storage.save_upload(
+                upload["data"], stored_name, self.uploads_dir, self.db_path
+            )
+        except RuntimeError:
+            logging.exception("Could not save an uploaded note file")
+            self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "File storage is unavailable")
+            return
 
         title = fields.get("title", "").strip() or orig_name
         tags = fields.get("tags", "").strip()
@@ -1456,7 +1509,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
         with db.get_connection(self.db_path) as conn:
             existing = conn.execute("SELECT stored_name FROM notes_items WHERE id = ?", (note_id,)).fetchone()
             if existing and existing["stored_name"]:
-                (self.uploads_dir / existing["stored_name"]).unlink(missing_ok=True)
+                if not self._delete_stored_upload(existing["stored_name"]):
+                    return
             conn.execute("DELETE FROM notes_items WHERE id = ?", (note_id,))
         self._send_json(HTTPStatus.OK, {"ok": True})
 

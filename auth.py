@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import database
 from storage import get_data_dir
 
 DEFAULT_AUTH_DB_PATH = get_data_dir() / "auth.db"
@@ -47,12 +48,8 @@ class GoogleEmailLinkRequired(Exception):
     """Raised when Google and password credentials must be linked explicitly."""
 
 
-def _connect(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+def _connect(path: Path) -> sqlite3.Connection | database.PostgresConnection:
+    return database.connect(path)
 
 
 @contextmanager
@@ -68,9 +65,15 @@ def _connection(path: Path) -> Iterator[sqlite3.Connection]:
 def init_auth_db(path: Path = DEFAULT_AUTH_DB_PATH) -> None:
     resolved_path = path.resolve()
     with _auth_db_init_lock:
-        if resolved_path in _initialized_auth_dbs and resolved_path.is_file():
+        if resolved_path in _initialized_auth_dbs and (
+            database.postgres_enabled() or resolved_path.is_file()
+        ):
             return
         with _connection(resolved_path) as conn:
+            if database.postgres_enabled():
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(current_schema())::bigint)"
+                ).fetchone()
             conn.executescript(
                 """
             CREATE TABLE IF NOT EXISTS email_accounts (
