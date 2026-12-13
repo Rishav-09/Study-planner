@@ -24,6 +24,10 @@ import server  # noqa: E402
 
 
 class StudyPlannerAPITests(unittest.TestCase):
+    def test_vercel_entrypoint_exports_http_handler(self) -> None:
+        self.assertIs(server.handler, server.PlannerHandler)
+        self.assertTrue(issubclass(server.handler, server.BaseHTTPRequestHandler))
+
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
         tmp_path = Path(self.tmp_dir.name)

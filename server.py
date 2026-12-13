@@ -1626,6 +1626,11 @@ class PlannerHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.CREATED, row)
 
 
+# Vercel's Python Functions runtime recognizes BaseHTTPRequestHandler subclasses
+# exported under this name as function entrypoints.
+handler = PlannerHandler
+
+
 def run_server(host: str = "0.0.0.0", port: int = 8000) -> None:
     """Initialize SQLite DB and run the multi-threaded HTTP server."""
     db.init_db()

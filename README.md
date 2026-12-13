@@ -28,6 +28,10 @@ python server.py
 
 Open **http://127.0.0.1:8000** in your browser. The printed Network URL is only suitable for unencrypted local access; sign-in from another device requires HTTPS.
 
+### Vercel deployment status
+
+`server.py` exports the existing HTTP handler for Vercel's Python Functions entrypoint. This addresses Vercel's missing-entrypoint build error, but does **not** make this SQLite-based application production-ready on Vercel: function filesystems are read-only apart from temporary storage, and local SQLite databases and uploaded files are not durable or shared across function instances. Do not use a Vercel deployment for persistent accounts/planner data until storage has been migrated to managed persistent services (a hosted database and durable file storage). For the current SQLite design, deploy on a host that provides a persistent disk.
+
 ### Google sign-in setup
 
 Set `GOOGLE_CLIENT_ID` to your Google OAuth 2.0 **Web application client ID** in the local `.env` file and in the hosted server's environment. Do not use an API key or client secret. In Google Cloud Console, add each exact app origin to that client's **Authorized JavaScript origins** (for local use, add `http://localhost:8000` and `http://127.0.0.1:8000` if you use both). Hosted deployments must use HTTPS and authorize the deployed origin as well. If Google reports that the origin is not allowed, the client ID or authorized-origin list does not match the URL you are visiting. Google sign-in from another device on the local network also requires a trusted HTTPS origin; the HTTP LAN URL is not sufficient.
