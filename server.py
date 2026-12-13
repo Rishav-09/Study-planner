@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import mimetypes
@@ -212,6 +213,21 @@ def allow_auth_attempt(
     return True
 
 
+def rate_limit_remote_address(
+    remote_address: str,
+    forwarded_for: str = "",
+    *,
+    trusted_proxy: bool = False,
+) -> str:
+    if trusted_proxy:
+        candidate = forwarded_for.split(",", 1)[0].strip()
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            pass
+    return remote_address or "unknown"
+
+
 def get_lan_ip() -> str:
     """Best-effort detection of the machine's local network IP for mobile access."""
     try:
@@ -295,6 +311,14 @@ class PlannerHandler(BaseHTTPRequestHandler):
         if code:
             payload["code"] = code
         self._send_json(status, payload)
+
+    def _rate_limit_remote_address(self) -> str:
+        remote_address = self.client_address[0] if self.client_address else "unknown"
+        return rate_limit_remote_address(
+            remote_address,
+            self.headers.get("x-forwarded-for", ""),
+            trusted_proxy=os.environ.get("VERCEL") == "1",
+        )
 
     def _read_json_body(self, max_bytes: int | None = None) -> dict[str, Any] | None:
         try:
@@ -610,7 +634,7 @@ class PlannerHandler(BaseHTTPRequestHandler):
         path = unquote(urlparse(self.path).path)
 
         if path in ("/api/support/contact", "/api/support/bug"):
-            remote_address = self.client_address[0] if self.client_address else "unknown"
+            remote_address = self._rate_limit_remote_address()
             if not allow_auth_attempt(remote_address, path, limit=5):
                 self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "Too many messages. Please wait and try again.")
                 return
@@ -624,7 +648,7 @@ class PlannerHandler(BaseHTTPRequestHandler):
             body = self._read_json_body(MAX_AUTH_BODY_BYTES)
             if body is None:
                 return
-            remote_address = self.client_address[0] if self.client_address else "unknown"
+            remote_address = self._rate_limit_remote_address()
             email = body.get("email")
             identity = email if isinstance(email, str) else ""
             if not allow_auth_attempt(remote_address, path, limit=60):
@@ -645,7 +669,7 @@ class PlannerHandler(BaseHTTPRequestHandler):
             "/api/auth/link-google",
             "/api/auth/link-email-password",
         }:
-            remote_address = self.client_address[0] if self.client_address else "unknown"
+            remote_address = self._rate_limit_remote_address()
             if not allow_auth_attempt(remote_address, path, limit=5):
                 self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "Too many attempts. Please wait and try again.")
                 return

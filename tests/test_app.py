@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -27,6 +28,55 @@ class StudyPlannerAPITests(unittest.TestCase):
     def test_vercel_entrypoint_exports_http_handler(self) -> None:
         self.assertTrue(issubclass(server.handler, server.BaseHTTPRequestHandler))
         self.assertTrue(issubclass(server.handler, server.PlannerHandler))
+
+    def test_vercel_rate_limit_uses_validated_forwarded_client_ip(self) -> None:
+        self.assertEqual(
+            server.rate_limit_remote_address(
+                "127.0.0.1",
+                "203.0.113.14, 10.0.0.1",
+                trusted_proxy=True,
+            ),
+            "203.0.113.14",
+        )
+        self.assertEqual(
+            server.rate_limit_remote_address(
+                "127.0.0.1",
+                "not-an-ip",
+                trusted_proxy=True,
+            ),
+            "127.0.0.1",
+        )
+        self.assertEqual(
+            server.rate_limit_remote_address(
+                "127.0.0.1",
+                "203.0.113.14",
+                trusted_proxy=False,
+            ),
+            "127.0.0.1",
+        )
+
+    def test_configured_data_directory_is_shared_by_auth_and_planner_databases(self) -> None:
+        with tempfile.TemporaryDirectory() as data_dir:
+            env = os.environ.copy()
+            env["STUDYFLOW_DATA_DIR"] = data_dir
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "from pathlib import Path; import auth, db; "
+                        f"root = Path({data_dir!r}); "
+                        "assert db.DEFAULT_DB_PATH == root / 'planner.db'; "
+                        "assert db.UPLOADS_DIR == root / 'uploads'; "
+                        "assert auth.DEFAULT_AUTH_DB_PATH == root / 'auth.db'"
+                    ),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()

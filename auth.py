@@ -15,7 +15,9 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-DEFAULT_AUTH_DB_PATH = Path(__file__).resolve().parent / "data" / "auth.db"
+from storage import get_data_dir
+
+DEFAULT_AUTH_DB_PATH = get_data_dir() / "auth.db"
 PASSWORD_ITERATIONS = 600_000
 SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
 EMAIL_TOKEN_TTL_SECONDS = 24 * 60 * 60

@@ -32,9 +32,21 @@ Open **http://127.0.0.1:8000** in your browser. The printed Network URL is only 
 
 `server.py` exports the existing HTTP handler for Vercel's Python Functions entrypoint. This addresses Vercel's missing-entrypoint build error, but does **not** make this SQLite-based application production-ready on Vercel: function filesystems are read-only apart from temporary storage, and local SQLite databases and uploaded files are not durable or shared across function instances. Do not use a Vercel deployment for persistent accounts/planner data until storage has been migrated to managed persistent services (a hosted database and durable file storage). For the current SQLite design, deploy on a host that provides a persistent disk.
 
+### Deploy with a persistent disk on Render
+
+The repository includes `render.yaml`, which creates a Python web service and mounts a persistent disk at `/var/data`. Planner SQLite files, auth accounts, and note uploads use that disk through `STUDYFLOW_DATA_DIR`. Render's persistent disks require a paid web-service plan and attach to one service instance.
+
+1. In Render, choose **New → Blueprint**, connect this repository, and deploy the `render.yaml` blueprint.
+2. In the new service's **Environment** settings, set `GOOGLE_CLIENT_ID` to your OAuth Web client ID and `APP_BASE_URL` to the exact HTTPS URL Render assigned to the service (for example, `https://studyflow-planner.onrender.com`).
+3. If you want password-reset emails and Contact Us / Report a Bug delivery, set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, and `CONTACT_EMAIL`. Use a Brevo SMTP key, not its API key. `SUPPORT_NAME` and `CONTACT_PHONE` are optional.
+4. In Google Cloud Console, add the Render HTTPS origin (scheme and hostname only, no trailing slash) to the same OAuth client's **Authorized JavaScript origins**.
+5. Redeploy after setting the environment values. Back up the Render disk regularly; local databases on your computer are not automatically copied to the new service.
+
+If Google says the app is in testing, add each allowed Google account under **Google Auth Platform → Audience → Test users**. To allow general users, publish the OAuth app and complete Google's verification requirements if prompted; the application cannot bypass Google's access restrictions.
+
 ### Google sign-in setup
 
-Set `GOOGLE_CLIENT_ID` to your Google OAuth 2.0 **Web application client ID** in the local `.env` file and in the hosted server's environment. Do not use an API key or client secret. In Google Cloud Console, add each exact app origin to that client's **Authorized JavaScript origins** (for local use, add `http://localhost:8000` and `http://127.0.0.1:8000` if you use both). Hosted deployments must use HTTPS and authorize the deployed origin as well. If Google reports that the origin is not allowed, the client ID or authorized-origin list does not match the URL you are visiting. Google sign-in from another device on the local network also requires a trusted HTTPS origin; the HTTP LAN URL is not sufficient.
+Set `GOOGLE_CLIENT_ID` to your Google OAuth 2.0 **Web application client ID** in the local `.env` file and in the hosted server's environment. On Render, set it in the service's **Environment** settings; on Vercel, it belongs under **Project Settings → Environment Variables** (`.env` is not deployed). Vercel still needs external persistent storage for this app's SQLite data. Do not use an API key or client secret. In Google Cloud Console, add each exact app origin to that client's **Authorized JavaScript origins** (for local use, add `http://localhost:8000` and `http://127.0.0.1:8000` if you use both). Hosted deployments must use HTTPS and authorize the deployed origin as well. If Google reports that the origin is not allowed, the client ID or authorized-origin list does not match the URL you are visiting. Google sign-in from another device on the local network also requires a trusted HTTPS origin; the HTTP LAN URL is not sufficient.
 
 For local Windows use, add `GOOGLE_CLIENT_ID=your-web-client-id.apps.googleusercontent.com` to `.env`, save it, stop the running server, then start StudyFlow again with `.\start_studyflow.ps1`. The launcher clears inherited values for this setting so the saved `.env` value is the one the app uses. The sign-in dialog reports when the setting is missing.
 

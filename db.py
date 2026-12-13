@@ -9,8 +9,10 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
+from storage import get_data_dir
+
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
+DATA_DIR = get_data_dir()
 UPLOADS_DIR = DATA_DIR / "uploads"
 DEFAULT_DB_PATH = DATA_DIR / "planner.db"
 
