@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from datetime import date, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import auth  # noqa: E402
 import db  # noqa: E402
 import server  # noqa: E402
 
@@ -23,12 +28,25 @@ class StudyPlannerAPITests(unittest.TestCase):
         self.tmp_dir = tempfile.TemporaryDirectory()
         tmp_path = Path(self.tmp_dir.name)
         self.db_path = tmp_path / "test_planner.db"
+        self.auth_db_path = tmp_path / "test_auth.db"
         self.uploads_dir = tmp_path / "uploads"
         db.init_db(self.db_path)
 
         class TestHandler(server.PlannerHandler):
             db_path = self.db_path
+            auth_db_path = self.auth_db_path
             uploads_dir = self.uploads_dir
+            GOOGLE_CLIENT_ID = "test-client-id"
+            EMAIL_AUTH_ENABLED = True
+
+            def _verify_id_token(self, token: str, audience: str) -> dict[str, str | bool]:
+                return {
+                    "sub": token,
+                    "email": f"{token}@example.test",
+                    "name": token,
+                    "picture": "",
+                    "email_verified": True,
+                }
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), TestHandler)
         self.port = self.httpd.server_address[1]
@@ -41,14 +59,44 @@ class StudyPlannerAPITests(unittest.TestCase):
         self.httpd.server_close()
         self.tmp_dir.cleanup()
 
-    def _req(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+    def test_local_env_file_loads_settings_without_overriding_process_values(self) -> None:
+        env_path = Path(self.tmp_dir.name) / ".env"
+        env_path.write_text(
+            "# local mail settings\n"
+            "SMTP_HOST=smtp-relay.brevo.com\n"
+            "SMTP_PASSWORD=pasted-key-with-#-character\n"
+            "PROCESS_ONLY=file-value\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"PROCESS_ONLY": "process-value"}, clear=True):
+            server.load_local_env(env_path)
+            self.assertEqual(os.environ["SMTP_HOST"], "smtp-relay.brevo.com")
+            self.assertEqual(os.environ["SMTP_PASSWORD"], "pasted-key-with-#-character")
+            self.assertEqual(os.environ["PROCESS_ONLY"], "process-value")
+
+    def _req(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        token: str = "test-user",
+    ) -> tuple[int, dict]:
         url = f"http://127.0.0.1:{self.port}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {"Content-Type": "application/json"} if body is not None else {}
+        headers = {"Authorization": f"Bearer {token}"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req) as resp:
-            raw = resp.read().decode("utf-8")
-            return resp.status, json.loads(raw)
+        try:
+            with urllib.request.urlopen(req) as resp:
+                raw = resp.read().decode("utf-8")
+                return resp.status, json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read().decode("utf-8")
+                return exc.code, json.loads(raw)
+            finally:
+                exc.close()
 
     def test_bootstrap_and_static_index(self) -> None:
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/") as resp:
@@ -56,11 +104,42 @@ class StudyPlannerAPITests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertIn("StudyFlow", html)
 
+    def test_auth_config_exposes_google_sign_in_alongside_email_auth(self) -> None:
+        handler = self.httpd.RequestHandlerClass
+        with (
+            mock.patch.object(handler, "GOOGLE_CLIENT_ID", ""),
+            mock.patch.dict(os.environ, {"GOOGLE_CLIENT_ID": ""}),
+        ):
+            status, config = self._req("GET", "/api/auth/config")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(config["client_id"], "")
+        self.assertTrue(config["email_password_enabled"])
+        self.assertTrue(config["password_recovery_enabled"])
+
+        with (
+            mock.patch.object(handler, "GOOGLE_CLIENT_ID", ""),
+            mock.patch.dict(os.environ, {"GOOGLE_CLIENT_ID": "owned.apps.googleusercontent.com"}),
+        ):
+            status, configured = self._req("GET", "/api/auth/config")
+        self.assertEqual(status, 200)
+        self.assertEqual(configured["client_id"], "owned.apps.googleusercontent.com")
+
         status, boot = self._req("GET", "/api/bootstrap")
         self.assertEqual(status, 200)
         self.assertGreaterEqual(len(boot["subjects"]), 6)
         self.assertGreaterEqual(len(boot["timetable"]["slots"]), 5)
         self.assertTrue(any(f["name"] == "Start Here — Guide" for f in boot["folders"]))
+        self.assertEqual(len(boot["timetable"]["cells"]), 1)
+        self.assertEqual(boot["goals"], [])
+        self.assertEqual(boot["todos"], [])
+        self.assertEqual(boot["syllabus"], [])
+        self.assertEqual(boot["mocks"], [])
+        self.assertEqual(boot["study_stats"]["focus_streak_days"], 0)
+        self.assertEqual(
+            boot["study_stats"]["study_history"],
+            [{"date": date.today().isoformat(), "duration_minutes": 0}],
+        )
 
         status_g, guide = self._req("GET", "/api/guide")
         self.assertEqual(status_g, 200)
@@ -69,6 +148,361 @@ class StudyPlannerAPITests(unittest.TestCase):
         status_p, preset_data = self._req("POST", "/api/preset", {"preset": "coding"})
         self.assertEqual(status_p, 200)
         self.assertTrue(any(s["name"] == "DSA & Algorithms" for s in preset_data["subjects"]))
+        self.assertEqual(len(preset_data["timetable"]["cells"]), 1)
+        self.assertEqual(preset_data["goals"], [])
+        self.assertEqual(preset_data["todos"], [])
+
+    def test_email_signup_logs_in_immediately_without_sending_verification(self) -> None:
+        with mock.patch.object(server, "send_auth_email") as send_email:
+            status, signup = self._req(
+                "POST",
+                "/api/auth/signup",
+                {
+                    "name": "Test User",
+                    "email": "test-user@example.test",
+                    "password": "correct horse battery",
+                },
+                token="",
+            )
+        self.assertEqual(status, 201)
+        self.assertTrue(signup["token"].startswith("sf1_"))
+        send_email.assert_not_called()
+
+        self._req(
+            "PUT",
+            "/api/settings",
+            {"workspace_title": "Email Planner"},
+            token=signup["token"],
+        )
+        status, login = self._req(
+            "POST",
+            "/api/auth/login",
+            {"email": "TEST-USER@example.test", "password": "correct horse battery"},
+            token="",
+        )
+        self.assertEqual(status, 200)
+        _, password_boot = self._req("GET", "/api/bootstrap", token=login["token"])
+        self.assertEqual(password_boot["settings"]["workspace_title"], "Email Planner")
+
+    def test_email_and_google_link_only_after_password_confirmation(self) -> None:
+        status, signup = self._req(
+            "POST",
+            "/api/auth/signup",
+            {
+                "name": "Email User",
+                "email": "email-google@example.test",
+                "password": "correct horse battery",
+            },
+            token="",
+        )
+        self.assertEqual(status, 201)
+        self._req(
+            "PUT",
+            "/api/settings",
+            {"workspace_title": "One Shared Planner"},
+            token=signup["token"],
+        )
+
+        status, result = self._req(
+            "POST",
+            "/api/auth/google-login",
+            {"credential": "email-google"},
+            token="",
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(result["code"], "email_account_link_required")
+
+        status, _ = self._req(
+            "POST",
+            "/api/auth/link-google",
+            {"credential": "email-google", "password": "wrong password"},
+            token="",
+        )
+        self.assertEqual(status, 401)
+
+        status, linked = self._req(
+            "POST",
+            "/api/auth/link-google",
+            {"credential": "email-google", "password": "correct horse battery"},
+            token="",
+        )
+        self.assertEqual(status, 200)
+        _, google_boot = self._req("GET", "/api/bootstrap", token=linked["token"])
+        self.assertEqual(google_boot["settings"]["workspace_title"], "One Shared Planner")
+
+        status, google_login = self._req(
+            "POST",
+            "/api/auth/google-login",
+            {"credential": "email-google"},
+            token="",
+        )
+        self.assertEqual(status, 200)
+        _, password_boot = self._req(
+            "GET",
+            "/api/bootstrap",
+            token=google_login["token"],
+        )
+        self.assertEqual(password_boot["settings"]["workspace_title"], "One Shared Planner")
+
+    def test_google_planner_can_add_password_signin(self) -> None:
+        status, google_login = self._req(
+            "POST",
+            "/api/auth/google-login",
+            {"credential": "google-first"},
+            token="",
+        )
+        self.assertEqual(status, 200)
+        self._req(
+            "PUT",
+            "/api/settings",
+            {"workspace_title": "Google Planner"},
+            token=google_login["token"],
+        )
+
+        status, signup_error = self._req(
+            "POST",
+            "/api/auth/signup",
+            {
+                "name": "Google User",
+                "email": "google-first@example.test",
+                "password": "correct horse battery",
+            },
+            token="",
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(signup_error["code"], "google_account_exists")
+
+        status, linked = self._req(
+            "POST",
+            "/api/auth/link-email-password",
+            {
+                "credential": "google-first",
+                "name": "Google User",
+                "email": "google-first@example.test",
+                "password": "correct horse battery",
+            },
+            token="",
+        )
+        self.assertEqual(status, 200)
+        _, email_boot = self._req("GET", "/api/bootstrap", token=linked["token"])
+        self.assertEqual(email_boot["settings"]["workspace_title"], "Google Planner")
+
+        status, email_login = self._req(
+            "POST",
+            "/api/auth/login",
+            {"email": "google-first@example.test", "password": "correct horse battery"},
+            token="",
+        )
+        self.assertEqual(status, 200)
+        _, restored = self._req("GET", "/api/bootstrap", token=email_login["token"])
+        self.assertEqual(restored["settings"]["workspace_title"], "Google Planner")
+
+    def test_password_sign_up_rejects_weak_passwords(self) -> None:
+        with mock.patch.object(server, "send_auth_email") as send_email:
+            status, result = self._req(
+                "POST",
+                "/api/auth/signup",
+                {"name": "Test User", "email": "weak@example.test", "password": "short"},
+                token="",
+            )
+        self.assertEqual(status, 400)
+        self.assertIn("12 characters", result["error"])
+        send_email.assert_not_called()
+
+    def test_login_rate_limit_does_not_block_a_different_account_from_same_ip(self) -> None:
+        email = f"repeated-{self.port}@example.test"
+        for _ in range(10):
+            status, _ = self._req(
+                "POST",
+                "/api/auth/login",
+                {"email": email, "password": "incorrect-password"},
+            )
+            self.assertEqual(status, 401)
+
+        status, body = self._req(
+            "POST",
+            "/api/auth/login",
+            {"email": email, "password": "incorrect-password"},
+        )
+        self.assertEqual(status, 429)
+        self.assertIn("account", body["error"])
+
+        status, body = self._req(
+            "POST",
+            "/api/auth/login",
+            {"email": f"first-attempt-{self.port}@example.test", "password": "incorrect-password"},
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(body["error"], "Email or password is incorrect.")
+
+    def test_email_auth_requires_smtp_and_a_secure_public_base_url(self) -> None:
+        smtp_config = {
+            "SMTP_HOST": "smtp.example.test",
+            "SMTP_FROM_EMAIL": "studyflow@example.test",
+            "SMTP_USERNAME": "studyflow-smtp-user",
+            "SMTP_PASSWORD": "test-smtp-password",
+            "APP_BASE_URL": "http://studyflow.example.test",
+        }
+        with mock.patch.dict(os.environ, smtp_config, clear=True):
+            self.assertFalse(server.email_delivery_configured())
+
+        smtp_config["APP_BASE_URL"] = "https://studyflow.example.test"
+        with mock.patch.dict(os.environ, smtp_config, clear=True):
+            self.assertTrue(server.email_delivery_configured())
+
+        smtp_config["APP_BASE_URL"] = "http://127.0.0.1:8000"
+        with mock.patch.dict(os.environ, smtp_config, clear=True):
+            self.assertTrue(server.email_delivery_configured())
+
+    def test_support_pages_send_contact_and_bug_reports_to_configured_email(self) -> None:
+        support_config = {
+            "SMTP_HOST": "smtp.example.test",
+            "SMTP_FROM_EMAIL": "no-reply@example.test",
+            "SMTP_USERNAME": "studyflow-smtp-user",
+            "SMTP_PASSWORD": "test-smtp-password",
+            "CONTACT_EMAIL": "support@example.test",
+        }
+        with mock.patch.dict(os.environ, support_config, clear=True):
+            status, config = self._req("GET", "/api/support/config", token="")
+            self.assertEqual(status, 200)
+            self.assertTrue(config["form_enabled"])
+            self.assertEqual(config["contact_email"], "support@example.test")
+
+            with mock.patch.object(server, "send_auth_email") as send_email:
+                status, result = self._req(
+                    "POST",
+                    "/api/support/contact",
+                    {
+                        "name": "StudyFlow User",
+                        "email": "user@example.test",
+                        "topic": "Account help",
+                        "message": "I need help updating my timetable.",
+                    },
+                    token="",
+                )
+                self.assertEqual(status, 202)
+                self.assertIn("sent", result["message"])
+                self.assertEqual(send_email.call_args.args[0], "support@example.test")
+                self.assertIn("I need help updating my timetable.", send_email.call_args.args[2])
+                self.assertEqual(send_email.call_args.kwargs["reply_to"], "user@example.test")
+
+                status, _ = self._req(
+                    "POST",
+                    "/api/support/bug",
+                    {
+                        "title": "Timer does not stop",
+                        "description": "The timer kept running after I clicked stop.",
+                        "steps": "Open the dashboard and click stop.",
+                        "page": "Dashboard",
+                        "email": "user@example.test",
+                    },
+                    token="",
+                )
+                self.assertEqual(status, 202)
+                self.assertEqual(send_email.call_count, 2)
+                self.assertIn("Timer does not stop", send_email.call_args.args[2])
+
+                status, invalid = self._req(
+                    "POST",
+                    "/api/support/contact",
+                    {
+                        "name": "StudyFlow User",
+                        "email": "not-an-email",
+                        "topic": "General question",
+                        "message": "Hello",
+                    },
+                    token="",
+                )
+                self.assertEqual(status, 400)
+                self.assertIn("valid email", invalid["error"])
+                self.assertEqual(send_email.call_count, 2)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SMTP_HOST": "smtp.example.test",
+                "SMTP_FROM_EMAIL": "no-reply@example.test",
+                "CONTACT_EMAIL": "support@example.test",
+            },
+            clear=True,
+        ):
+            status, config = self._req("GET", "/api/support/config", token="")
+            self.assertEqual(status, 200)
+            self.assertFalse(config["form_enabled"])
+            self.assertEqual(
+                config["missing_settings"],
+                ["SMTP_USERNAME", "SMTP_PASSWORD"],
+            )
+            status, unavailable = self._req(
+                "POST",
+                "/api/support/contact",
+                {
+                    "name": "StudyFlow User",
+                    "email": "user@example.test",
+                    "topic": "General question",
+                    "message": "Hello",
+                },
+                token="",
+            )
+            self.assertEqual(status, 503)
+            self.assertIn("not configured", unavailable["error"])
+
+    def test_support_email_errors_identify_smtp_authentication_failure(self) -> None:
+        support_config = {
+            "SMTP_HOST": "smtp.example.test",
+            "SMTP_FROM_EMAIL": "no-reply@example.test",
+            "SMTP_USERNAME": "studyflow-smtp-user",
+            "SMTP_PASSWORD": "test-smtp-password",
+            "CONTACT_EMAIL": "support@example.test",
+        }
+        smtp_error = server.smtplib.SMTPAuthenticationError(535, b"credentials rejected")
+        with mock.patch.dict(os.environ, support_config, clear=True):
+            with mock.patch.object(server, "send_auth_email", side_effect=smtp_error):
+                status, result = self._req(
+                    "POST",
+                    "/api/support/contact",
+                    {
+                        "name": "StudyFlow User",
+                        "email": "user@example.test",
+                        "topic": "General question",
+                        "message": "Hello",
+                    },
+                    token="",
+                )
+
+        self.assertEqual(status, 502)
+        self.assertEqual(result["code"], "smtp_auth_failed")
+        self.assertIn("SMTP_USERNAME and SMTP_PASSWORD", result["error"])
+        self.assertNotIn("credentials rejected", result["error"])
+
+    def test_support_email_errors_identify_unverified_sender(self) -> None:
+        support_config = {
+            "SMTP_HOST": "smtp.example.test",
+            "SMTP_FROM_EMAIL": "no-reply@example.test",
+            "SMTP_USERNAME": "studyflow-smtp-user",
+            "SMTP_PASSWORD": "test-smtp-password",
+            "CONTACT_EMAIL": "support@example.test",
+        }
+        smtp_error = server.smtplib.SMTPSenderRefused(
+            550, b"sender rejected", "no-reply@example.test"
+        )
+        with mock.patch.dict(os.environ, support_config, clear=True):
+            with mock.patch.object(server, "send_auth_email", side_effect=smtp_error):
+                status, result = self._req(
+                    "POST",
+                    "/api/support/contact",
+                    {
+                        "name": "StudyFlow User",
+                        "email": "user@example.test",
+                        "topic": "General question",
+                        "message": "Hello",
+                    },
+                    token="",
+                )
+
+        self.assertEqual(status, 502)
+        self.assertEqual(result["code"], "smtp_sender_rejected")
+        self.assertIn("Verify that address as a sender", result["error"])
 
     def test_timetable_save_and_persistence(self) -> None:
         _, slot = self._req("POST", "/api/timetable/slots", {"label": "22:15 - 23:00"})
@@ -131,7 +565,10 @@ class StudyPlannerAPITests(unittest.TestCase):
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/api/notes/upload",
             data=body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Authorization": "Bearer test-user",
+            },
             method="POST",
         )
         with urllib.request.urlopen(req) as resp:
@@ -142,7 +579,11 @@ class StudyPlannerAPITests(unittest.TestCase):
         self.assertTrue(stored_file.is_file())
 
         # Fetch uploaded file back via /api/files/<id>
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/files/{uploaded['id']}") as resp:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/files/{uploaded['id']}",
+            headers={"Authorization": "Bearer test-user"},
+        )
+        with urllib.request.urlopen(req) as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn(b"Amoeba", resp.read())
 
@@ -163,6 +604,14 @@ class StudyPlannerAPITests(unittest.TestCase):
         status, sess = self._req("POST", "/api/sessions", {"subject_id": subj_id, "duration_minutes": 45})
         self.assertEqual(status, 201)
         self.assertEqual(sess["duration_minutes"], 45)
+        self.assertEqual(sess["topic"], "")
+
+        _, custom_sess = self._req(
+            "POST",
+            "/api/sessions",
+            {"duration_minutes": 15, "topic": "Integration by parts"},
+        )
+        self.assertEqual(custom_sess["topic"], "Integration by parts")
 
         status, mock = self._req(
             "POST",
@@ -174,6 +623,126 @@ class StudyPlannerAPITests(unittest.TestCase):
         _, export_data = self._req("GET", "/api/export")
         self.assertIn("timetable_cells", export_data)
         self.assertIn("mock_tests", export_data)
+
+    def test_api_requires_google_identity(self) -> None:
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/bootstrap")
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(req)
+        self.assertEqual(error.exception.code, 401)
+        error.exception.close()
+        self.assertEqual(error.exception.code, 401)
+
+    def test_google_accounts_have_separate_planner_data(self) -> None:
+        _, subject = self._req("POST", "/api/subjects", {"name": "Private Subject", "color": "#123456"})
+
+        _, other_account = self._req("GET", "/api/bootstrap", token="other-user")
+        self.assertFalse(any(item["name"] == "Private Subject" for item in other_account["subjects"]))
+
+        _, original_account = self._req("GET", "/api/bootstrap")
+        self.assertIn(subject["id"], [item["id"] for item in original_account["subjects"]])
+
+    def test_legacy_demo_timer_entries_do_not_create_a_focus_streak(self) -> None:
+        created_at = "2024-01-01T10:00:00"
+        with db.get_connection(self.db_path) as conn:
+            conn.execute("DELETE FROM settings WHERE key = 'legacy_sample_sessions_marked'")
+            for offset, minutes in enumerate((50, 60, 80, 105, 120)):
+                session_date = (date.today() - timedelta(days=4 - offset)).isoformat()
+                conn.execute(
+                    """
+                    INSERT INTO study_sessions (duration_minutes, mode, session_date, created_at)
+                    VALUES (?, 'focus', ?, ?)
+                    """,
+                    (minutes, session_date, created_at),
+                )
+
+        db.init_db(self.db_path)
+        with db.get_connection(self.db_path) as conn:
+            modes = [row["mode"] for row in conn.execute("SELECT mode FROM study_sessions").fetchall()]
+            stats = db.get_study_stats(conn)
+        self.assertEqual(modes, ["sample"] * 5)
+        self.assertEqual(stats["focus_streak_days"], 0)
+
+    def test_legacy_demo_planner_content_is_removed_without_deleting_custom_data(self) -> None:
+        with db.get_connection(self.db_path) as conn:
+            conn.execute("DELETE FROM settings WHERE key = 'legacy_demo_content_removed'")
+            conn.execute("DELETE FROM timetable_cells")
+            conn.execute(
+                "INSERT INTO timetable_cells (slot_id, day_index, title) VALUES (1, 0, 'Morning Concept Reading')"
+            )
+            conn.execute(
+                """
+                INSERT INTO timetable_cells (slot_id, day_index, title, notes)
+                VALUES (2, 6, 'Morning Concept Reading', 'My customized version')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO goals (scope, title, created_at)
+                VALUES ('daily', 'Complete today''s core chapter notes', '2024-01-01')
+                """
+            )
+            conn.execute(
+                "INSERT INTO goals (scope, title, created_at) VALUES ('daily', 'My own goal', '2024-01-01')"
+            )
+
+        db.init_db(self.db_path)
+        with db.get_connection(self.db_path) as conn:
+            cells = [
+                (row["title"], row["notes"])
+                for row in conn.execute("SELECT title, notes FROM timetable_cells").fetchall()
+            ]
+            goals = [row["title"] for row in conn.execute("SELECT title FROM goals").fetchall()]
+        self.assertEqual(cells, [("Morning Concept Reading", "My customized version")])
+        self.assertEqual(goals, ["My own goal"])
+
+    def test_legacy_demo_cleanup_adds_one_example_when_no_custom_timetable_remains(self) -> None:
+        with db.get_connection(self.db_path) as conn:
+            conn.execute("DELETE FROM settings WHERE key = 'legacy_demo_content_removed'")
+            conn.execute("DELETE FROM timetable_cells")
+            conn.execute(
+                "INSERT INTO timetable_cells (slot_id, day_index, title) VALUES (1, 0, 'Morning Concept Reading')"
+            )
+
+        db.init_db(self.db_path)
+        with db.get_connection(self.db_path) as conn:
+            cells = [row["title"] for row in conn.execute("SELECT title FROM timetable_cells").fetchall()]
+        self.assertEqual(cells, ["Example: Study Mathematics"])
+
+    def test_timetable_streak_requires_all_sessions_and_focus_time_is_historic(self) -> None:
+        _, boot = self._req("GET", "/api/bootstrap")
+        day_index = (date.today().weekday()) % 7
+        slots = boot["timetable"]["slots"][:2]
+        cells = [
+            {"slot_id": slots[0]["id"], "day_index": day_index, "title": "Session one", "subject_id": None},
+            {"slot_id": slots[1]["id"], "day_index": day_index, "title": "Session two", "subject_id": None},
+        ]
+        self._req("PUT", "/api/timetable", {"slots": boot["timetable"]["slots"], "cells": cells})
+
+        _, first = self._req(
+            "POST",
+            "/api/timetable/completions",
+            {"slot_id": slots[0]["id"], "completed": True},
+        )
+        self.assertEqual(first["study_stats"]["schedule_streak_days"], 0)
+
+        _, second = self._req(
+            "POST",
+            "/api/timetable/completions",
+            {"slot_id": slots[1]["id"], "completed": True},
+        )
+        self.assertEqual(second["study_stats"]["schedule_streak_days"], 1)
+
+        _, session = self._req(
+            "POST",
+            "/api/sessions",
+            {"duration_minutes": 75, "mode": "focus"},
+        )
+        self.assertEqual(session["study_stats"]["focus_streak_days"], 1)
+        today = date.today().isoformat()
+        self.assertEqual(
+            next(row["duration_minutes"] for row in session["study_stats"]["study_history"] if row["date"] == today),
+            75,
+        )
 
 
 if __name__ == "__main__":

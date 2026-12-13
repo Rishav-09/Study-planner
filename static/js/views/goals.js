@@ -28,7 +28,23 @@ export function renderGoals(root, actionsEl, rerender) {
     ...state.subjects.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`),
   ].join("");
 
+  const focusMinutesToday = state.sessions
+    .filter((session) => session.session_date === todayIso() && session.mode === "focus")
+    .reduce((total, session) => total + Number(session.duration_minutes || 0), 0);
+  const focusHoursToday = Math.floor(focusMinutesToday / 60);
+  const focusMinutesRemainder = focusMinutesToday % 60;
+  const focusDurationLabel = focusHoursToday
+    ? `${focusHoursToday}h ${focusMinutesRemainder}m`
+    : `${focusMinutesToday}m`;
+
   const addBarHtml = `
+    <section class="goal-focus-summary card">
+      <div>
+        <div class="goal-focus-title">${icon("clock", 17)} Today's focus time</div>
+        <div class="goal-focus-caption">Automatically updates when you finish a timer session.</div>
+      </div>
+      <strong>${esc(focusDurationLabel)}</strong>
+    </section>
     <form id="add-goal-form" class="card" style="margin-bottom:18px;">
       <div style="display:grid;grid-template-columns:150px 1fr 180px 150px auto;gap:10px;align-items:center;" class="goal-form-grid">
         <select class="select" name="scope">

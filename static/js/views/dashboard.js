@@ -2,301 +2,215 @@ import { api } from "../api.js";
 import { icon } from "../icons.js";
 import { DAYS, daysUntil, esc, getSubject, state, subjectBadge, toast, todayDayIndex, todayIso } from "../state.js";
 
-function renderWeeklyHoursSvg() {
-  const days = [];
-  const today = new Date();
-  for (let i = 6; i >= 0; i--) {
-    const d = new Date(today);
-    d.setDate(today.getDate() - i);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
-    const iso = `${y}-${m}-${day}`;
-    const mins = state.sessions
-      .filter((s) => s.session_date === iso)
-      .reduce((acc, s) => acc + Number(s.duration_minutes || 0), 0);
-    days.push({
-      label: d.toLocaleDateString(undefined, { weekday: "short" }),
-      hours: +(mins / 60).toFixed(1),
-    });
-  }
-  const maxH = Math.max(2, ...days.map((d) => d.hours));
-  const bars = days
-    .map((d, idx) => {
-      const h = Math.round((d.hours / maxH) * 90);
-      const x = 18 + idx * 52;
-      const y = 108 - h;
-      return `
-        <rect x="${x}" y="${y}" width="32" height="${Math.max(4, h)}" rx="7" fill="url(#barGrad)" />
-        <text x="${x + 16}" y="${y - 5}" text-anchor="middle" font-size="10" font-weight="700" fill="currentColor">${d.hours}h</text>
-        <text x="${x + 16}" y="126" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">${d.label}</text>
-      `;
-    })
-    .join("");
-
-  return `
-    <svg viewBox="0 0 390 136" style="width:100%;height:150px;display:block;">
-      <defs>
-        <linearGradient id="barGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="#4f46e5" />
-          <stop offset="100%" stop-color="#06b6d4" />
-        </linearGradient>
-      </defs>
-      ${bars}
-    </svg>
-  `;
+function formatStudyDuration(minutes) {
+  const hours = Math.floor(minutes / 60);
+  const remainingMinutes = minutes % 60;
+  if (hours && remainingMinutes) return `${hours}h ${remainingMinutes}m`;
+  if (hours) return `${hours}h`;
+  return `${remainingMinutes}m`;
 }
 
 export function renderDashboard(root, actionsEl, rerender, navigate) {
   actionsEl.innerHTML = `
-    <button class="btn btn-secondary" id="dash-go-tt">${icon("calendar", 15)} Open Full Timetable</button>
-    <button class="btn btn-primary" id="dash-go-notes">${icon("upload", 15)} Upload Notes</button>
+    <button class="btn btn-primary" id="dashboard-add-goal" type="button">${icon("plus", 15)} Set a goal</button>
   `;
 
-  const daysLeft = daysUntil(state.settings.exam_date);
-  const dailyGoals = state.goals.filter((g) => g.scope === "daily");
-  const dailyDone = dailyGoals.filter((g) => g.completed).length;
-  const activeTodos = state.todos.filter((t) => !t.completed).length;
-
   const today = todayIso();
-  const totalWeekMins = state.sessions
-    .filter((s) => daysUntil(s.session_date) !== null && daysUntil(s.session_date) >= -6)
-    .reduce((acc, s) => acc + Number(s.duration_minutes || 0), 0);
+  const todayIndex = todayDayIndex();
+  const todayGoals = state.goals.filter((goal) => goal.scope === "daily");
+  const completedGoals = todayGoals.filter((goal) => goal.completed).length;
+  const todayFocusMinutes = state.sessions
+    .filter((session) => session.session_date === today && session.mode === "focus")
+    .reduce((total, session) => total + Number(session.duration_minutes || 0), 0);
 
-  const masteredCount = state.syllabus.filter((t) => t.status === "mastered" || t.status === "revised").length;
-  const syllabusPct = state.syllabus.length ? Math.round((masteredCount / state.syllabus.length) * 100) : 0;
-
-  const todayIdx = todayDayIndex();
   const todayBlocks = state.timetable.slots
     .map((slot) => {
       const cell = state.timetable.cells.find(
-        (c) => Number(c.slot_id) === Number(slot.id) && Number(c.day_index) === todayIdx
+        (item) => Number(item.slot_id) === Number(slot.id) && Number(item.day_index) === todayIndex
       );
       if (!cell || (!cell.title && !cell.subject_id)) return null;
-      return { slot: slot.label, cell, subject: getSubject(cell.subject_id) };
+      return { slot, cell, subject: getSubject(cell.subject_id) };
     })
     .filter(Boolean);
 
-  const todayScheduleHtml = todayBlocks.length
+  const completedSlots = new Set((state.completedTimetableSlots || []).map(Number));
+  const completedBlocks = todayBlocks.filter(({ slot }) => completedSlots.has(Number(slot.id))).length;
+  const planHtml = todayBlocks.length
     ? todayBlocks
         .map(({ slot, cell, subject }) => {
-          const color = subject?.color || "#4f46e5";
-          const tint = subject?.bg_tint || "#eef2ff";
+          const color = subject?.color || "#7464df";
           return `
-          <div class="tt-card" style="--cell-color:${esc(color)};--cell-bg:${esc(tint)};min-height:auto;flex-direction:row;align-items:center;">
-            <div>
-              <div style="font-size:11px;font-weight:700;opacity:0.75;">${esc(slot)}</div>
-              <div class="tt-card-title">${esc(cell.title || subject?.name)}</div>
+            <div class="dashboard-plan-row" style="--plan-accent:${esc(color)}">
+              <div class="dashboard-plan-time">${esc(slot.label)}</div>
+              <div class="dashboard-plan-copy">
+                <strong>${esc(cell.title || subject?.name || "Study session")}</strong>
+                ${subjectBadge(cell.subject_id)}
+              </div>
+              <label class="dashboard-plan-check">
+                <input type="checkbox" class="check-box timetable-completion" data-slot-id="${Number(slot.id)}"
+                  ${completedSlots.has(Number(slot.id)) ? "checked" : ""}
+                  aria-label="Mark ${esc(cell.title || subject?.name || "study block")} complete" />
+                <span>Done</span>
+              </label>
             </div>
-            ${subject ? `<span class="tt-card-subj">${esc(subject.name)}</span>` : ""}
-          </div>
-        `;
+          `;
         })
         .join("")
-    : `<div style="padding:20px;text-align:center;color:var(--text-muted);border:1px dashed var(--border);border-radius:12px;">No blocks scheduled for ${DAYS[todayIdx]}. Add some in Timetable!</div>`;
+    : `
+      <div class="dashboard-empty">
+        <p>No study sessions planned for ${DAYS[todayIndex]}.</p>
+        <button class="btn btn-secondary btn-sm" id="dashboard-add-schedule" type="button">Build today’s plan</button>
+      </div>
+    `;
 
-  const dueRevisions = [
-    ...state.notes
-      .filter((n) => n.needs_revision && (!n.next_revision_date || n.next_revision_date <= today))
-      .map((n) => ({ kind: "note", id: n.id, title: n.title, date: n.next_revision_date || today })),
-    ...state.syllabus
-      .filter((t) => t.needs_revision && (!t.next_revision_date || t.next_revision_date <= today))
-      .map((t) => ({ kind: "syllabus", id: t.id, title: t.chapter, date: t.next_revision_date || today })),
-  ];
-
-  const revHtml = dueRevisions.length
-    ? dueRevisions
-        .slice(0, 5)
-        .map(
-          (r) => `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;background:var(--surface-2);border-radius:10px;border:1px solid var(--border);">
-          <div>
-            <div style="font-size:13px;font-weight:600;">${esc(r.title)}</div>
-            <div style="font-size:11px;color:var(--text-muted);">${r.kind === "note" ? "Note" : "Chapter"} • Due ${esc(r.date)}</div>
-          </div>
-          <button class="btn btn-success btn-sm dash-mark-rev" data-kind="${r.kind}" data-id="${r.id}">Revised</button>
+  const focusStreak = Number(state.studyStats?.focus_streak_days || 0);
+  const scheduleStreak = Number(state.studyStats?.schedule_streak_days || 0);
+  const studyHistory = [...(state.studyStats?.study_history || [])].sort((a, b) => b.date.localeCompare(a.date));
+  const visibleHistory = state.ui.studyHistoryExpanded ? studyHistory : studyHistory.slice(0, 7);
+  const historyMaxMinutes = Math.max(1, ...visibleHistory.map((entry) => Number(entry.duration_minutes || 0)));
+  const historyMinutes = visibleHistory.reduce(
+    (total, entry) => total + Number(entry.duration_minutes || 0),
+    0
+  );
+  const historyHtml = visibleHistory
+    .map((entry) => {
+      const entryDate = new Date(`${entry.date}T00:00:00`);
+      const label =
+        entry.date === today
+          ? "Today"
+          : entryDate.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+      const minutes = Number(entry.duration_minutes || 0);
+      const width = minutes ? Math.max(4, Math.round((minutes / historyMaxMinutes) * 100)) : 0;
+      return `
+        <div class="study-history-row ${minutes ? "has-study" : "no-study"}">
+          <div class="study-history-date">${esc(label)}</div>
+          <div class="study-history-track"><span style="width:${width}%;"></span></div>
+          <strong>${minutes ? esc(formatStudyDuration(minutes)) : "No study"}</strong>
         </div>
-      `
-        )
-        .join("")
-    : `<div style="padding:18px;text-align:center;font-size:13px;color:var(--text-muted);">All caught up on revisions!</div>`;
-
-  const niceDate = new Date().toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
+      `;
+    })
+    .join("");
+  const historyStartLabel = state.accountStartedDate
+    ? new Date(`${state.accountStartedDate}T00:00:00`).toLocaleDateString(undefined, {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      })
+    : "your first sign-in";
+  const daysLeft = daysUntil(state.settings.exam_date);
+  const targetText =
+    daysLeft === null
+      ? "Add a target date in settings"
+      : `${Math.max(0, daysLeft)} ${daysLeft === 1 ? "day" : "days"} to ${state.settings.exam_name || "your target"}`;
+  const dateLabel = new Date().toLocaleDateString(undefined, {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+  });
 
   root.innerHTML = `
-    <div class="hero-banner">
+    <section class="dashboard-welcome card">
       <div>
-        <div style="font-size:12px;font-weight:800;letter-spacing:0.06em;text-transform:uppercase;color:var(--primary);margin-bottom:4px;">
-          ${esc(niceDate)} • ${esc(state.settings.exam_name || "My Target Goal")}
-        </div>
-        <h2 style="margin:0;font-size:24px;font-weight:900;letter-spacing:-0.03em;">
-          Ready to lock in today?
-        </h2>
-        <p style="margin:4px 0 0;font-size:13.5px;color:var(--text-muted);">
-          You have <strong>${todayBlocks.length} study blocks</strong> planned today and <strong>${dailyGoals.length - dailyDone} daily goals</strong> left to crush.
-        </p>
+        <p class="dashboard-eyebrow">${esc(dateLabel)}</p>
+        <h2>Start with the next thing.</h2>
+        <p>You don’t need a perfect routine. Just choose what comes next.</p>
       </div>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;">
-        <button class="btn btn-secondary" id="hero-open-goals">${icon("target", 15)} Check Goals</button>
-        <button class="btn btn-primary" id="hero-open-tt">${icon("calendar", 15)} View Colourful Timetable</button>
+      <div class="dashboard-target">
+        <span>${icon("target", 16)} YOUR TARGET</span>
+        <strong>${esc(targetText)}</strong>
       </div>
-    </div>
+    </section>
 
-    <div class="grid-4" style="margin-bottom:18px;">
-      <div class="stat-card">
-        <div class="stat-pill-icon" style="background:rgba(255,92,53,0.12);color:#ff5c35;">${icon("compass", 18)}</div>
-        <div class="stat-label">Target Countdown</div>
-        <div class="stat-value">${daysLeft !== null ? `${Math.max(0, daysLeft)} Days` : "Set Date"}</div>
-        <div class="stat-sub">${esc(state.settings.exam_date || "No target date")}</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-pill-icon" style="background:rgba(13,148,136,0.12);color:#0d9488;">${icon("checkSquare", 18)}</div>
-        <div class="stat-label">Daily Goals</div>
-        <div class="stat-value">${dailyDone}/${dailyGoals.length}</div>
-        <div class="stat-sub">${activeTodos} active to-do tasks</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-pill-icon" style="background:rgba(8,145,178,0.12);color:#0891b2;">${icon("clock", 18)}</div>
-        <div class="stat-label">7-Day Study Time</div>
-        <div class="stat-value">${(totalWeekMins / 60).toFixed(1)} hrs</div>
-        <div class="stat-sub">Logged via Focus Timer</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-pill-icon" style="background:rgba(124,58,237,0.12);color:#7c3aed;">${icon("book", 18)}</div>
-        <div class="stat-label">Syllabus Mastery</div>
-        <div class="stat-value">${syllabusPct}%</div>
-        <div class="stat-sub">${masteredCount}/${state.syllabus.length} chapters done</div>
-      </div>
-    </div>
+    <section class="dashboard-metrics" aria-label="Today at a glance">
+      <article class="dashboard-metric">
+        <span>FOCUS TIME</span>
+        <strong>${esc(formatStudyDuration(todayFocusMinutes))}</strong>
+        <small>Studied today</small>
+      </article>
+      <article class="dashboard-metric">
+        <span>TODAY’S PLAN</span>
+        <strong>${completedBlocks}<i> / ${todayBlocks.length}</i></strong>
+        <small>Sessions completed</small>
+      </article>
+      <article class="dashboard-metric">
+        <span>DAILY GOALS</span>
+        <strong>${completedGoals}<i> / ${todayGoals.length}</i></strong>
+        <small>${todayGoals.length - completedGoals} left to complete</small>
+      </article>
+    </section>
 
-    <div class="grid-2" style="margin-bottom:18px;">
-      <section class="card">
+    <section class="dashboard-main-grid">
+      <section class="card dashboard-plan-card">
         <div class="card-header">
-          <h2 class="card-title">${icon("calendar", 18)} Today's Study Plan (${DAYS[todayIdx]})</h2>
-          <button class="btn btn-ghost btn-sm" id="dash-edit-tt">Edit</button>
+          <div>
+            <p class="dashboard-section-eyebrow">ON THE PLAN</p>
+            <h2 class="card-title">Today’s plan</h2>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="dashboard-edit-plan" type="button">Edit timetable</button>
         </div>
-        <div style="display:flex;flex-direction:column;gap:9px;">
-          ${todayScheduleHtml}
-        </div>
+        <div class="dashboard-plan-list">${planHtml}</div>
+        ${todayBlocks.length
+          ? `<p class="dashboard-plan-footer">${completedBlocks} of ${todayBlocks.length} sessions complete</p>`
+          : ""}
       </section>
 
-      <section class="card">
+      <section class="card dashboard-rhythm-card">
         <div class="card-header">
-          <h2 class="card-title">${icon("clock", 18)} Weekly Focus Hours</h2>
-          <span class="badge" style="background:var(--primary-soft);color:var(--primary);">Last 7 Days</span>
+          <div>
+            <p class="dashboard-section-eyebrow">A RECORD OF THE WORK</p>
+            <h2 class="card-title">Your rhythm</h2>
+          </div>
+          <span class="dashboard-history-total">${esc(formatStudyDuration(historyMinutes))}</span>
         </div>
-        ${renderWeeklyHoursSvg()}
-        <div style="margin-top:12px;">
-          <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:8px;">SPACED REVISION DUE</div>
-          <div style="display:flex;flex-direction:column;gap:8px;">${revHtml}</div>
+        <div class="dashboard-streaks">
+          <div class="dashboard-streak">
+            <span class="focus-fire-icon" aria-hidden="true">🔥</span>
+            <div><strong>${focusStreak} ${focusStreak === 1 ? "day" : "days"}</strong><small>Focus streak</small></div>
+          </div>
+          <div class="dashboard-streak">
+            <span class="schedule-fire-icon" aria-hidden="true">🔥</span>
+            <div><strong>${scheduleStreak} ${scheduleStreak === 1 ? "day" : "days"}</strong><small>Plan streak</small></div>
+          </div>
         </div>
+        <div class="dashboard-history-heading">
+          <strong>Study history</strong>
+          <span>Since ${esc(historyStartLabel)}</span>
+        </div>
+        <div class="study-history-list">${historyHtml || `<div class="study-history-empty">Your focus sessions will appear here.</div>`}</div>
+        ${studyHistory.length > 7
+          ? `<button class="btn btn-ghost btn-sm study-history-more" id="study-history-toggle" type="button">${state.ui.studyHistoryExpanded ? "Show recent days" : `See full history · ${studyHistory.length} days`}</button>`
+          : ""}
       </section>
-    </div>
+    </section>
 
-    <div class="grid-2">
-      <section class="card">
-        <div class="card-header">
-          <h2 class="card-title">${icon("target", 18)} Quick Goals Check-In</h2>
-          <button class="btn btn-ghost btn-sm" id="dash-all-goals">View All</button>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:8px;">
-          ${
-            state.goals
-              .slice(0, 5)
-              .map(
-                (g) => `
-              <div class="goal-item ${g.completed ? "done" : ""}" style="padding:9px 12px;">
-                <input type="checkbox" class="check-box dash-goal-toggle" data-id="${g.id}" ${g.completed ? "checked" : ""} />
-                <div class="item-body">
-                  <div class="item-title" style="font-size:13.5px;">${esc(g.title)}</div>
-                  <div class="item-meta">
-                    <span class="badge" style="background:var(--surface);border:1px solid var(--border);text-transform:capitalize;">${esc(g.scope)}</span>
-                    ${subjectBadge(g.subject_id)}
-                  </div>
-                </div>
-              </div>
-            `
-              )
-              .join("") || `<div style="color:var(--text-muted);font-size:13px;">No goals added yet.</div>`
-          }
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="card-header">
-          <h2 class="card-title">${icon("checkSquare", 18)} Quick To-Do List</h2>
-          <button class="btn btn-ghost btn-sm" id="dash-all-todos">View All</button>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:8px;">
-          ${
-            state.todos
-              .slice(0, 5)
-              .map(
-                (t) => `
-              <div class="todo-item ${t.completed ? "done" : ""}" style="padding:9px 12px;">
-                <input type="checkbox" class="check-box dash-todo-toggle" data-id="${t.id}" ${t.completed ? "checked" : ""} />
-                <div class="item-body">
-                  <div class="item-title" style="font-size:13.5px;">${esc(t.title)}</div>
-                  <div class="item-meta">${subjectBadge(t.subject_id)}</div>
-                </div>
-              </div>
-            `
-              )
-              .join("") || `<div style="color:var(--text-muted);font-size:13px;">No tasks added yet.</div>`
-          }
-        </div>
-      </section>
-    </div>
+    <nav class="dashboard-shortcuts" aria-label="Study tools">
+      <button class="dashboard-shortcut" type="button" data-shortcut="goals">${icon("target", 17)} Goals <span>→</span></button>
+      <button class="dashboard-shortcut" type="button" data-shortcut="todos">${icon("checkSquare", 17)} To-Do List <span>→</span></button>
+      <button class="dashboard-shortcut" type="button" data-shortcut="notes">${icon("folder", 17)} Notes Vault <span>→</span></button>
+    </nav>
   `;
 
-  document.getElementById("hero-open-tt").onclick = () => navigate("timetable");
-  document.getElementById("hero-open-goals").onclick = () => navigate("goals");
-  document.getElementById("dash-go-tt").onclick = () => navigate("timetable");
-  document.getElementById("dash-edit-tt").onclick = () => {
-    state.ui.timetableEditMode = true;
-    navigate("timetable");
-  };
-  document.getElementById("dash-go-notes").onclick = () => navigate("notes");
-  document.getElementById("dash-all-goals").onclick = () => navigate("goals");
-  document.getElementById("dash-all-todos").onclick = () => navigate("todos");
-
-  root.querySelectorAll(".dash-goal-toggle").forEach((cb) => {
-    cb.onchange = async () => {
-      const id = Number(cb.dataset.id);
-      const updated = await api.updateGoal(id, { completed: cb.checked });
-      const idx = state.goals.findIndex((g) => Number(g.id) === id);
-      if (idx >= 0) state.goals[idx] = updated;
-      rerender();
-    };
+  document.getElementById("dashboard-add-goal").onclick = () => navigate("goals");
+  document.getElementById("dashboard-edit-plan").onclick = () => navigate("timetable");
+  document.getElementById("dashboard-add-schedule")?.addEventListener("click", () => navigate("timetable"));
+  root.querySelectorAll("[data-shortcut]").forEach((button) => {
+    button.onclick = () => navigate(button.dataset.shortcut);
+  });
+  document.getElementById("study-history-toggle")?.addEventListener("click", () => {
+    state.ui.studyHistoryExpanded = !state.ui.studyHistoryExpanded;
+    rerender();
   });
 
-  root.querySelectorAll(".dash-todo-toggle").forEach((cb) => {
-    cb.onchange = async () => {
-      const id = Number(cb.dataset.id);
-      const updated = await api.updateTodo(id, { completed: cb.checked });
-      const idx = state.todos.findIndex((t) => Number(t.id) === id);
-      if (idx >= 0) state.todos[idx] = updated;
-      rerender();
-    };
-  });
-
-  root.querySelectorAll(".dash-mark-rev").forEach((btn) => {
-    btn.onclick = async () => {
-      const id = Number(btn.dataset.id);
+  root.querySelectorAll(".timetable-completion").forEach((checkbox) => {
+    checkbox.onchange = async () => {
       try {
-        if (btn.dataset.kind === "note") {
-          const updated = await api.updateNote(id, { action: "mark_revised" });
-          const idx = state.notes.findIndex((n) => Number(n.id) === id);
-          if (idx >= 0) state.notes[idx] = updated;
-        } else {
-          const updated = await api.updateSyllabusTopic(id, { action: "mark_revised" });
-          const idx = state.syllabus.findIndex((t) => Number(t.id) === id);
-          if (idx >= 0) state.syllabus[idx] = updated;
-        }
-        toast("Marked revised! Next spaced review scheduled.", "success");
+        const result = await api.setTimetableCompletion(Number(checkbox.dataset.slotId), checkbox.checked);
+        state.completedTimetableSlots = result.completed_timetable_slots;
+        state.studyStats = result.study_stats;
         rerender();
-      } catch (err) {
-        toast(err.message, "error");
+      } catch (error) {
+        toast(error.message, "error");
+        rerender();
       }
     };
   });

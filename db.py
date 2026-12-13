@@ -34,7 +34,6 @@ def get_connection(db_path: Path = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connecti
 
 def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
     """Create tables if they do not exist and seed initial CDS starter data."""
-    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     with get_connection(db_path) as conn:
         conn.executescript(
             """
@@ -66,6 +65,18 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
                 PRIMARY KEY (slot_id, day_index),
                 FOREIGN KEY (slot_id) REFERENCES timetable_slots(id) ON DELETE CASCADE,
                 FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS schedule_day_snapshots (
+                activity_date TEXT PRIMARY KEY,
+                required_count INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS timetable_completions (
+                activity_date TEXT NOT NULL,
+                slot_id INTEGER NOT NULL,
+                completed_at TEXT NOT NULL,
+                PRIMARY KEY (activity_date, slot_id)
             );
 
             CREATE TABLE IF NOT EXISTS goals (
@@ -136,6 +147,7 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
             CREATE TABLE IF NOT EXISTS study_sessions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 subject_id INTEGER,
+                topic TEXT NOT NULL DEFAULT '',
                 duration_minutes INTEGER NOT NULL,
                 mode TEXT NOT NULL DEFAULT 'focus',
                 session_date TEXT NOT NULL,
@@ -174,6 +186,11 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
             );
             """
         )
+        session_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(study_sessions)").fetchall()
+        }
+        if "topic" not in session_columns:
+            conn.execute("ALTER TABLE study_sessions ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
 
         # Seed default settings & starter data only on a fresh database
         existing_subjects = conn.execute("SELECT COUNT(*) FROM subjects").fetchone()[0]
@@ -185,12 +202,170 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
         conn.execute(
             "INSERT OR IGNORE INTO settings (key, value) VALUES ('workspace_title', 'STUDYFLOW')"
         )
-        # Ensure today's visit is recorded so streak starts automatically on first open
-        today_str = date.today().isoformat()
+        _mark_legacy_sample_sessions(conn)
+        _remove_legacy_demo_content(conn)
+
+
+def _mark_legacy_sample_sessions(conn: sqlite3.Connection) -> None:
+    """Keep the original demo timer entries from counting as real study time."""
+    migration_key = "legacy_sample_sessions_marked"
+    if conn.execute("SELECT 1 FROM settings WHERE key = ?", (migration_key,)).fetchone():
+        return
+
+    grouped: dict[str, list[sqlite3.Row]] = {}
+    for row in conn.execute(
+        "SELECT id, session_date, duration_minutes, mode, created_at FROM study_sessions"
+    ).fetchall():
+        grouped.setdefault(row["created_at"], []).append(row)
+
+    expected_durations = [50, 60, 80, 105, 120]
+    for rows in grouped.values():
+        if len(rows) != len(expected_durations):
+            continue
+        if sorted(row["duration_minutes"] for row in rows) != expected_durations:
+            continue
+        if any(row["mode"] != "focus" for row in rows):
+            continue
+        session_dates = sorted(date.fromisoformat(row["session_date"]) for row in rows)
+        if all((session_dates[index] - session_dates[index - 1]).days == 1 for index in range(1, len(session_dates))):
+            conn.executemany(
+                "UPDATE study_sessions SET mode = 'sample' WHERE id = ?",
+                [(row["id"],) for row in rows],
+            )
+
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, '1')",
+        (migration_key,),
+    )
+
+
+def _remove_legacy_demo_content(conn: sqlite3.Connection) -> None:
+    """Remove untouched sample records from older planner databases."""
+    migration_key = "legacy_demo_content_removed"
+    if conn.execute("SELECT 1 FROM settings WHERE key = ?", (migration_key,)).fetchone():
+        return
+
+    sample_cells = (
+        (0, 0, "Morning Concept Reading"),
+        (0, 2, "Quick Flashcards & Notes"),
+        (0, 4, "Timed Practice Warmup"),
+        (0, 6, "Weekly Full Practice Test"),
+        (1, 0, "Deep Problem Solving"),
+        (1, 1, "Core Chapter Study"),
+        (1, 2, "Practice Set & Proofs"),
+        (1, 3, "Concept Mastery Session"),
+        (1, 4, "Topic Quiz + Review"),
+        (1, 5, "Previous Papers Timed Set"),
+        (2, 0, "Notes & Summary Writing"),
+        (2, 1, "Core Theory + Examples"),
+        (2, 3, "Diagrams & Key Formulas"),
+        (2, 5, "Weak Area Repair"),
+        (3, 0, "Daily Revision Block"),
+        (3, 2, "Reading & Comprehension"),
+        (3, 4, "Weekly Goal Check-in"),
+    )
+    sample_goals = (
+        "Complete today's core chapter notes",
+        "Solve 25 timed practice questions",
+        "Finish full unit + review weak concepts",
+        "Attempt 2 timed sectional tests",
+        "Complete 4 full mock tests & mistake log",
+    )
+    sample_todos = (
+        "Upload handwritten chapter notes into Notes Vault",
+        "Customize my timetable colours & study blocks",
+        "Review mistake notebook before sleep",
+    )
+    sample_chapters = (
+        "Foundations & Core Formulas",
+        "Probability & Problem Sets",
+        "Key Concepts & Diagrams",
+        "Comprehension & Writing Practice",
+        "Full Syllabus Mock Review",
+    )
+
+    def delete_sample_titles(table: str, column: str, titles: tuple[str, ...]) -> None:
+        placeholders = ",".join("?" for _ in titles)
+        conn.execute(f"DELETE FROM {table} WHERE {column} IN ({placeholders})", titles)
+
+    delete_sample_titles("goals", "title", sample_goals)
+    delete_sample_titles("todos", "title", sample_todos)
+    delete_sample_titles("syllabus_topics", "chapter", sample_chapters)
+    delete_sample_titles("mock_tests", "title", ("Diagnostic Test #1", "Practice Mock #2"))
+
+    note_folder = conn.execute(
+        """
+        SELECT folder.id, folder.created_at
+        FROM note_folders AS folder
+        JOIN note_folders AS parent ON parent.id = folder.parent_id
+        WHERE folder.name = 'Reproduction'
+            AND parent.name IN ('Science', 'English', 'System Design')
+        LIMIT 1
+        """
+    ).fetchone()
+    if note_folder:
         conn.execute(
-            "INSERT OR IGNORE INTO study_activity (activity_date, actions_count, last_action) VALUES (?, 1, 'visit')",
-            (today_str,),
+            """
+            DELETE FROM notes_items
+            WHERE folder_id = ? AND title = 'Reproduction Key Concepts'
+                AND content LIKE '# Reproduction — Quick Notes%'
+            """,
+            (note_folder["id"],),
         )
+        conn.execute(
+            """
+            DELETE FROM note_folders
+            WHERE created_at = ? AND name != 'Start Here — Guide'
+                AND NOT EXISTS (
+                    SELECT 1 FROM notes_items WHERE folder_id = note_folders.id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM note_folders AS child WHERE child.parent_id = note_folders.id
+                )
+            """,
+            (note_folder["created_at"],),
+        )
+
+    slot_ids = [
+        row["id"]
+        for row in conn.execute(
+            "SELECT id FROM timetable_slots ORDER BY sort_order, id"
+        ).fetchall()
+    ]
+    removed_cells = 0
+    for slot_index, day_index, title in sample_cells:
+        if slot_index >= len(slot_ids):
+            continue
+        removed_cells += conn.execute(
+            """
+            DELETE FROM timetable_cells
+            WHERE slot_id = ? AND day_index = ? AND title = ? AND notes = ''
+            """,
+            (slot_ids[slot_index], day_index, title),
+        ).rowcount
+    has_timetable_entries = conn.execute(
+        "SELECT 1 FROM timetable_cells LIMIT 1"
+    ).fetchone()
+    if removed_cells and not has_timetable_entries:
+        slot = conn.execute(
+            "SELECT id FROM timetable_slots ORDER BY sort_order, id LIMIT 1"
+        ).fetchone()
+        subject = conn.execute(
+            "SELECT id, name FROM subjects ORDER BY sort_order, id LIMIT 1"
+        ).fetchone()
+        if slot and subject:
+            conn.execute(
+                """
+                INSERT INTO timetable_cells (slot_id, day_index, title, subject_id, notes)
+                VALUES (?, 0, ?, ?, '')
+                """,
+                (slot["id"], f"Example: Study {subject['name']}", subject["id"]),
+            )
+
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, '1')",
+        (migration_key,),
+    )
 
 
 def _seed_initial_data(conn: sqlite3.Connection, preset: str = "general") -> None:
@@ -212,7 +387,6 @@ def _seed_initial_data(conn: sqlite3.Connection, preset: str = "general") -> Non
             ("workspace_title", "STUDYFLOW"),
             ("exam_name", preset_titles.get(preset, "My Exam / Goal Target")),
             ("exam_date", exam_default),
-            ("streak_days", "3"),
             ("theme", "light"),
             ("has_seen_guide", "0"),
         ],
@@ -261,9 +435,6 @@ def _seed_initial_data(conn: sqlite3.Connection, preset: str = "general") -> Non
         for row in conn.execute("SELECT id, name FROM subjects").fetchall()
     }
     first_sub = subjects[0][0]
-    second_sub = subjects[1][0] if len(subjects) > 1 else first_sub
-    third_sub = subjects[2][0] if len(subjects) > 2 else first_sub
-    rev_sub = subjects[-1][0]
 
     slots = [
         ("07:00 - 08:30", 1),
@@ -282,96 +453,13 @@ def _seed_initial_data(conn: sqlite3.Connection, preset: str = "general") -> Non
     ]
 
     if preset != "blank":
-        sample_cells = [
-            (slot_ids[0], 0, "Morning Concept Reading", third_sub),
-            (slot_ids[0], 2, "Quick Flashcards & Notes", rev_sub),
-            (slot_ids[0], 4, "Timed Practice Warmup", first_sub),
-            (slot_ids[0], 6, "Weekly Full Practice Test", rev_sub),
-            (slot_ids[1], 0, "Deep Problem Solving", first_sub),
-            (slot_ids[1], 1, "Core Chapter Study", second_sub),
-            (slot_ids[1], 2, "Practice Set & Proofs", first_sub),
-            (slot_ids[1], 3, "Concept Mastery Session", second_sub),
-            (slot_ids[1], 4, "Topic Quiz + Review", first_sub),
-            (slot_ids[1], 5, "Previous Papers Timed Set", rev_sub),
-            (slot_ids[2], 0, "Notes & Summary Writing", second_sub),
-            (slot_ids[2], 1, "Core Theory + Examples", third_sub),
-            (slot_ids[2], 3, "Diagrams & Key Formulas", second_sub),
-            (slot_ids[2], 5, "Weak Area Repair", first_sub),
-            (slot_ids[3], 0, "Daily Revision Block", rev_sub),
-            (slot_ids[3], 2, "Reading & Comprehension", third_sub),
-            (slot_ids[3], 4, "Weekly Goal Check-in", rev_sub),
-        ]
-        for slot_id, day_idx, title, subj_name in sample_cells:
-            conn.execute(
-                "INSERT INTO timetable_cells (slot_id, day_index, title, subject_id, notes) VALUES (?, ?, ?, ?, '')",
-                (slot_id, day_idx, title, sub_map.get(subj_name)),
-            )
-
-        week_end = (today + timedelta(days=(6 - today.weekday()))).isoformat()
-        month_end = (today.replace(day=28)).isoformat()
-        sample_goals = [
-            ("daily", "Complete today's core chapter notes", sub_map[second_sub], today.isoformat(), 0),
-            ("daily", "Solve 25 timed practice questions", sub_map[first_sub], today.isoformat(), 1),
-            ("weekly", "Finish full unit + review weak concepts", sub_map[first_sub], week_end, 0),
-            ("weekly", "Attempt 2 timed sectional tests", sub_map[rev_sub], week_end, 0),
-            ("monthly", "Complete 4 full mock tests & mistake log", sub_map[rev_sub], month_end, 0),
-        ]
-        for scope, title, subj_id, t_date, done in sample_goals:
-            conn.execute(
-                """
-                INSERT INTO goals (scope, title, subject_id, target_date, notes, completed, created_at, completed_at)
-                VALUES (?, ?, ?, ?, '', ?, ?, ?)
-                """,
-                (scope, title, subj_id, t_date, done, now_iso, now_iso if done else ""),
-            )
-
-        sample_todos = [
-            ("Upload handwritten chapter notes into Notes Vault", "high", sub_map[second_sub], today.isoformat(), 0),
-            ("Customize my timetable colours & study blocks", "medium", sub_map[first_sub], today.isoformat(), 0),
-            ("Review mistake notebook before sleep", "low", sub_map[rev_sub], "", 1),
-        ]
-        for title, prio, subj_id, due, done in sample_todos:
-            conn.execute(
-                """
-                INSERT INTO todos (title, priority, subject_id, due_date, completed, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (title, prio, subj_id, due, done, now_iso),
-            )
-
-        for subj_id, chapter, status, rev, rev_date in [
-            (sub_map[first_sub], "Foundations & Core Formulas", "mastered", 0, ""),
-            (sub_map[first_sub], "Probability & Problem Sets", "studying", 1, today.isoformat()),
-            (sub_map[second_sub], "Key Concepts & Diagrams", "studying", 1, today.isoformat()),
-            (sub_map[third_sub], "Comprehension & Writing Practice", "revised", 0, ""),
-            (sub_map[rev_sub], "Full Syllabus Mock Review", "not_started", 0, ""),
-        ]:
-            conn.execute(
-                """
-                INSERT INTO syllabus_topics (subject_id, chapter, status, needs_revision, revision_stage, next_revision_date)
-                VALUES (?, ?, ?, ?, 0, ?)
-                """,
-                (subj_id, chapter, status, rev, rev_date),
-            )
-
-        for offset, mins, subj in [(4, 80, first_sub), (3, 105, second_sub), (2, 60, third_sub), (1, 120, first_sub), (0, 50, rev_sub)]:
-            d = (today - timedelta(days=offset)).isoformat()
-            conn.execute(
-                "INSERT INTO study_sessions (subject_id, duration_minutes, mode, session_date, created_at) VALUES (?, ?, 'focus', ?, ?)",
-                (sub_map[subj], mins, d, now_iso),
-            )
-
-        for title, paper, score, max_m, acc, t_date, weak in [
-            ("Diagnostic Test #1", "Full Test", 64.0, 100, 70.0, (today - timedelta(days=10)).isoformat(), "Probability, Time Management"),
-            ("Practice Mock #2", "Full Test", 78.0, 100, 81.5, (today - timedelta(days=3)).isoformat(), "Formula Recall"),
-        ]:
-            conn.execute(
-                """
-                INSERT INTO mock_tests (title, paper, score, max_marks, accuracy, test_date, weak_topics, notes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)
-                """,
-                (title, paper, score, max_m, acc, t_date, weak, now_iso),
-            )
+        conn.execute(
+            """
+            INSERT INTO timetable_cells (slot_id, day_index, title, subject_id, notes)
+            VALUES (?, 0, ?, ?, '')
+            """,
+            (slot_ids[0], f"Example: Study {first_sub}", sub_map[first_sub]),
+        )
 
     # Always create a Welcome / Start Here folder + user guide note + subject folders
     conn.execute(
@@ -404,107 +492,79 @@ def _seed_initial_data(conn: sqlite3.Connection, preset: str = "general") -> Non
         ),
     )
 
-    if preset != "blank":
-        conn.execute(
-            "INSERT INTO note_folders (name, parent_id, color, created_at) VALUES (?, NULL, ?, ?)",
-            (second_sub, "#059669", now_iso),
-        )
-        s2_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-        conn.execute(
-            "INSERT INTO note_folders (name, parent_id, color, created_at) VALUES (?, ?, ?, ?)",
-            ("Reproduction", s2_id, "#10b981", now_iso),
-        )
-        repro_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-        conn.execute(
-            """
-            INSERT INTO notes_items (
-                folder_id, title, item_type, content, tags, needs_revision,
-                revision_stage, next_revision_date, created_at, updated_at
-            ) VALUES (?, ?, 'markdown', ?, ?, 1, 0, ?, ?, ?)
-            """,
-            (
-                repro_id,
-                "Reproduction Key Concepts",
-                "# Reproduction — Quick Notes\n\n"
-                "- **Binary Fission**: Asexual reproduction where a single cell splits into two identical daughter cells (seen in *Amoeba*).\n"
-                "- **Multiple Fission**: Nucleus divides repeatedly to form many daughter cells inside a cyst (seen in *Plasmodium*).\n"
-                "- **Budding**: New organism develops from an outgrowth/bud on the parent body (seen in *Hydra* and *Yeast*).\n"
-                "- **Stamen**: Male reproductive organ of a flower consisting of **anther** (produces pollen) and **filament**.\n"
-                "- **Pistil / Carpel**: Female reproductive part of a flower made of **stigma**, **style**, and **ovary**.\n"
-                "- **Double Fertilization**: Unique to angiosperms; one sperm fuses with the egg (zygote) and the other fuses with polar nuclei (endosperm).\n"
-                "- **Fallopian Tube (Ampulla)**: Exact site of fertilization in humans before the zygote implants in the uterus.\n"
-                "- **Placenta**: Specialized tissue connecting fetus to uterine wall for nutrition, oxygen supply, and waste removal.\n",
-                "biology, reproduction, revision",
-                today.isoformat(),
-                now_iso,
-                now_iso,
-            ),
-        )
-        conn.execute(
-            "INSERT INTO note_folders (name, parent_id, color, created_at) VALUES (?, NULL, ?, ?)",
-            ("Mistake Vault", "#e11d48", now_iso),
-        )
-
-    # Seed today's activity so the streak starts live at 1+ days and tracks daily from here
+def get_account_started_date(conn: sqlite3.Connection, initial_date: date) -> date:
+    """Return the account's first planner-use date, recording it on first bootstrap."""
     conn.execute(
-        "INSERT OR IGNORE INTO study_activity (activity_date, actions_count, last_action) VALUES (?, 1, 'visit')",
-        (today.isoformat(),),
+        "INSERT OR IGNORE INTO settings (key, value) VALUES ('account_started_date', ?)",
+        (initial_date.isoformat(),),
     )
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'account_started_date'"
+    ).fetchone()
+    return date.fromisoformat(row["value"])
 
 
-def record_daily_activity(db_path: Path = DEFAULT_DB_PATH, action: str = "study") -> dict[str, Any]:
-    """Log today's study activity and return updated streak summary."""
-    today_str = date.today().isoformat()
-    with get_connection(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO study_activity (activity_date, actions_count, last_action)
-            VALUES (?, 1, ?)
-            ON CONFLICT(activity_date) DO UPDATE SET
-                actions_count = actions_count + 1,
-                last_action = excluded.last_action
-            """,
-            (today_str, action),
-        )
-        return compute_streak(conn)
-
-
-def compute_streak(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Compute consecutive active study days up to today, plus last 14 days history."""
-    rows = conn.execute(
-        "SELECT activity_date, actions_count FROM study_activity ORDER BY activity_date DESC"
+def get_study_stats(
+    conn: sqlite3.Connection,
+    today: date | None = None,
+    account_started: date | None = None,
+) -> dict[str, Any]:
+    """Return focus and timetable streaks plus a daily study-time history."""
+    today = today or date.today()
+    history_start = account_started or today - timedelta(days=13)
+    if history_start > today:
+        history_start = today
+    focus_rows = conn.execute(
+        """
+        SELECT session_date, SUM(duration_minutes) AS duration_minutes
+        FROM study_sessions
+        WHERE mode = 'focus' AND session_date BETWEEN ? AND ?
+        GROUP BY session_date
+        ORDER BY session_date DESC
+        """,
+        (history_start.isoformat(), today.isoformat()),
     ).fetchall()
-    date_counts = {r["activity_date"]: r["actions_count"] for r in rows}
+    focus_by_date = {row["session_date"]: int(row["duration_minutes"] or 0) for row in focus_rows}
 
-    today = date.today()
-    today_iso = today.isoformat()
-    yesterday_iso = (today - timedelta(days=1)).isoformat()
+    schedule_rows = conn.execute(
+        """
+        SELECT snapshot.activity_date, snapshot.required_count,
+            COUNT(completion.slot_id) AS completed_count
+        FROM schedule_day_snapshots AS snapshot
+        LEFT JOIN timetable_completions AS completion
+            ON completion.activity_date = snapshot.activity_date
+        WHERE snapshot.activity_date BETWEEN ? AND ?
+        GROUP BY snapshot.activity_date, snapshot.required_count
+        ORDER BY snapshot.activity_date DESC
+        """,
+        (history_start.isoformat(), today.isoformat()),
+    ).fetchall()
+    completed_schedule_dates = {
+        row["activity_date"]
+        for row in schedule_rows
+        if row["required_count"] > 0 and row["completed_count"] >= row["required_count"]
+    }
 
-    streak = 0
-    start_date = today_iso
-    cursor = today if today_iso in date_counts else (today - timedelta(days=1) if yesterday_iso in date_counts else None)
-    if cursor is not None:
-        while cursor.isoformat() in date_counts:
+    def streak_for(active_dates: set[str]) -> int:
+        cursor = today if today.isoformat() in active_dates else today - timedelta(days=1)
+        streak = 0
+        while cursor.isoformat() in active_dates:
             streak += 1
-            start_date = cursor.isoformat()
             cursor -= timedelta(days=1)
+        return streak
 
-    last_14 = []
-    for offset in range(13, -1, -1):
-        d_iso = (today - timedelta(days=offset)).isoformat()
-        last_14.append({"date": d_iso, "active": d_iso in date_counts, "actions": date_counts.get(d_iso, 0)})
+    history = [
+        {
+            "date": (today - timedelta(days=offset)).isoformat(),
+            "duration_minutes": focus_by_date.get((today - timedelta(days=offset)).isoformat(), 0),
+        }
+        for offset in range((today - history_start).days, -1, -1)
+    ]
 
-    # Keep settings.streak_days synced with real calculated streak
-    conn.execute(
-        "INSERT INTO settings (key, value) VALUES ('streak_days', ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (str(streak),),
-    )
     return {
-        "streak_days": streak,
-        "streak_start_date": start_date if streak > 0 else "",
-        "today_actions": date_counts.get(today_iso, 0),
-        "history": last_14,
+        "focus_streak_days": streak_for({day for day, minutes in focus_by_date.items() if minutes > 0}),
+        "schedule_streak_days": streak_for(completed_schedule_dates),
+        "study_history": history,
     }
 
 

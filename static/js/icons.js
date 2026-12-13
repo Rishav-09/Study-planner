@@ -24,6 +24,9 @@ const SVG_PATHS = {
   close: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
   eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
   compass: '<circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>',
+  mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><polyline points="3 7 12 13 21 7"/>',
+  send: '<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>',
+  bug: '<path d="M8 8h8v9a4 4 0 0 1-8 0V8z"/><path d="M10 4a2 2 0 0 1 4 0"/><path d="M4 13h4m8 0h4M5 7l3 2m8 0 3-2M5 19l3-2m8 0 3 2"/>',
 };
 
 export function icon(name, size = 18) {

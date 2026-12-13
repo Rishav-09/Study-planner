@@ -2,27 +2,214 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import mimetypes
 import os
 import re
 import socket
+import smtplib
+import ssl
+import threading
+import time
 import uuid
 from datetime import date, datetime, timedelta
+from email.message import EmailMessage
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
+import auth
 import db
+from google.auth.exceptions import GoogleAuthError
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2 import id_token
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 REVISION_INTERVALS = [1, 3, 7, 21, 30]
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB per uploaded note file
+MAX_AUTH_BODY_BYTES = 16 * 1024
+MAX_FEEDBACK_BODY_BYTES = 16 * 1024
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+DEFAULT_SUPPORT_NAME = "StudyFlow Support"
+DEFAULT_CONTACT_EMAIL = "officalrishav7@gmail.com"
+DEFAULT_CONTACT_PHONE = "9258136894"
+_verified_token_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_verified_token_lock = threading.Lock()
+_user_storage_lock = threading.Lock()
+_auth_rate_lock = threading.Lock()
+_auth_rate_attempts: dict[tuple[str, str], list[float]] = {}
+
+
+def load_local_env(path: Path = BASE_DIR / ".env") -> None:
+    if not path.is_file():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise RuntimeError(f"Unable to read {path.name}.") from exc
+
+    for line_number, raw_line in enumerate(lines, start=1):
+        line = raw_line.lstrip("\ufeff").strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise ValueError(f"Invalid {path.name} entry on line {line_number}; expected NAME=value.")
+        name, value = line.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError(f"Invalid setting name in {path.name} on line {line_number}.")
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if name not in os.environ:
+            os.environ[name] = value
+
+
+load_local_env()
+
+
+def verify_google_id_token(token: str, audience: str) -> dict[str, Any]:
+    """Verify a Google ID token and cache its claims until it expires."""
+    cache_key = hashlib.sha256(f"{audience}:{token}".encode("utf-8")).hexdigest()
+    now = datetime.now().timestamp()
+    with _verified_token_lock:
+        for key, (expires_at, _) in list(_verified_token_cache.items()):
+            if expires_at <= now:
+                _verified_token_cache.pop(key, None)
+        cached = _verified_token_cache.get(cache_key)
+        if cached and cached[0] > now:
+            return cached[1]
+
+    claims = id_token.verify_oauth2_token(token, GoogleAuthRequest(), audience)
+    subject = claims.get("sub")
+    if not isinstance(subject, str) or not subject:
+        raise ValueError("Google token is missing its subject")
+    profile = {
+        "sub": subject,
+        "email": str(claims.get("email", "")),
+        "name": str(claims.get("name", "")),
+        "picture": str(claims.get("picture", "")),
+        "email_verified": claims.get("email_verified") is True,
+    }
+    expires_at = float(claims["exp"])
+    with _verified_token_lock:
+        _verified_token_cache[cache_key] = (expires_at, profile)
+    return profile
+
+
+def smtp_delivery_configured() -> bool:
+    return not smtp_missing_settings()
+
+
+def smtp_missing_settings() -> list[str]:
+    missing = [
+        name
+        for name in ("SMTP_HOST", "SMTP_FROM_EMAIL", "SMTP_USERNAME", "SMTP_PASSWORD")
+        if not os.environ.get(name, "").strip()
+    ]
+    try:
+        port = int(os.environ.get("SMTP_PORT", "587"))
+    except ValueError:
+        return [*missing, "SMTP_PORT (must be a number from 1 to 65535)"]
+    if not 1 <= port <= 65535:
+        missing.append("SMTP_PORT (must be a number from 1 to 65535)")
+    return missing
+
+
+def email_delivery_configured() -> bool:
+    base_url = os.environ.get("APP_BASE_URL", "").strip()
+    parsed_base_url = urlparse(base_url)
+    secure_base_url = parsed_base_url.scheme == "https" or (
+        parsed_base_url.scheme == "http" and parsed_base_url.hostname in LOCAL_HOSTS
+    )
+    return bool(
+        smtp_delivery_configured()
+        and parsed_base_url.netloc
+        and secure_base_url
+        and not parsed_base_url.username
+        and not parsed_base_url.password
+        and not parsed_base_url.query
+        and not parsed_base_url.fragment
+    )
+
+
+def support_contact_email() -> str:
+    email = os.environ.get("CONTACT_EMAIL", DEFAULT_CONTACT_EMAIL).strip()
+    try:
+        return auth.normalize_email(email) if email else ""
+    except ValueError:
+        return ""
+
+
+def support_contact_name() -> str:
+    return os.environ.get("SUPPORT_NAME", DEFAULT_SUPPORT_NAME).strip() or DEFAULT_SUPPORT_NAME
+
+
+def support_contact_phone() -> str:
+    return os.environ.get("CONTACT_PHONE", DEFAULT_CONTACT_PHONE).strip()
+
+
+def send_auth_email(recipient: str, subject: str, body: str, reply_to: str | None = None) -> None:
+    host = os.environ.get("SMTP_HOST", "").strip()
+    sender = os.environ.get("SMTP_FROM_EMAIL", "").strip()
+    if not host or not sender:
+        raise RuntimeError("Email delivery is not configured.")
+    try:
+        port = int(os.environ.get("SMTP_PORT", "587"))
+    except ValueError as exc:
+        raise RuntimeError("SMTP_PORT must be a valid port number.") from exc
+    if not 1 <= port <= 65535:
+        raise RuntimeError("SMTP_PORT must be between 1 and 65535.")
+
+    message = EmailMessage()
+    message["From"] = sender
+    message["To"] = recipient
+    message["Subject"] = subject
+    if reply_to:
+        message["Reply-To"] = reply_to
+    message.set_content(body)
+    with smtplib.SMTP(host, port, timeout=15) as smtp:
+        smtp.ehlo()
+        smtp.starttls(context=ssl.create_default_context())
+        smtp.ehlo()
+        username = os.environ.get("SMTP_USERNAME", "").strip()
+        password = os.environ.get("SMTP_PASSWORD", "")
+        if username:
+            smtp.login(username, password)
+        smtp.send_message(message)
+
+
+def allow_auth_attempt(
+    remote_address: str,
+    route: str,
+    limit: int = 10,
+    window_seconds: int = 900,
+    identity: str | None = None,
+) -> bool:
+    now = time.monotonic()
+    if identity is not None:
+        identity_hash = hashlib.sha256(identity.strip().casefold().encode("utf-8")).hexdigest()
+        route = f"{route}:{identity_hash}"
+    key = (remote_address, route)
+    with _auth_rate_lock:
+        attempts = [item for item in _auth_rate_attempts.get(key, []) if now - item < window_seconds]
+        if len(attempts) >= limit:
+            _auth_rate_attempts[key] = attempts
+            return False
+        attempts.append(now)
+        _auth_rate_attempts[key] = attempts
+        if len(_auth_rate_attempts) > 5000:
+            for old_key, old_attempts in list(_auth_rate_attempts.items()):
+                if not old_attempts or now - old_attempts[-1] >= window_seconds:
+                    _auth_rate_attempts.pop(old_key, None)
+    return True
 
 
 def get_lan_ip() -> str:
@@ -82,8 +269,11 @@ class PlannerHandler(BaseHTTPRequestHandler):
     """Handles static file serving and REST API requests."""
 
     db_path: Path = db.DEFAULT_DB_PATH
+    auth_db_path: Path = auth.DEFAULT_AUTH_DB_PATH
     uploads_dir: Path = db.UPLOADS_DIR
     server_port: int = 8000
+    GOOGLE_CLIENT_ID: str = ""
+    EMAIL_AUTH_ENABLED: bool | None = None
 
     protocol_version = "HTTP/1.1"
 
@@ -100,14 +290,20 @@ class PlannerHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _send_error_json(self, status: int, message: str) -> None:
-        self._send_json(status, {"error": message})
+    def _send_error_json(self, status: int, message: str, code: str | None = None) -> None:
+        payload = {"error": message}
+        if code:
+            payload["code"] = code
+        self._send_json(status, payload)
 
-    def _read_json_body(self) -> dict[str, Any] | None:
+    def _read_json_body(self, max_bytes: int | None = None) -> dict[str, Any] | None:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+            return None
+        if max_bytes is not None and length > max_bytes:
+            self._send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large.")
             return None
         if length <= 0:
             return {}
@@ -121,6 +317,111 @@ class PlannerHandler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._send_error_json(HTTPStatus.BAD_REQUEST, "Malformed JSON payload")
             return None
+
+    def _authenticate_api(self, path: str) -> bool:
+        if not path.startswith("/api/") or path in ("/api/auth/config", "/api/support/config"):
+            return True
+
+        authorization = self.headers.get("Authorization", "")
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "Sign in to access your planner.")
+            return False
+
+        token = token.strip()
+        if token.startswith("sf1_"):
+            profile = auth.authenticate_session(token, self.auth_db_path)
+            if not profile:
+                self._send_error_json(HTTPStatus.UNAUTHORIZED, "Your sign-in has expired. Please sign in again.")
+                return False
+        else:
+            client_id = self._google_client_id()
+            if not client_id:
+                self._send_error_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "Google sign-in is not configured. Set GOOGLE_CLIENT_ID on the server.",
+                )
+                return False
+            try:
+                profile = self._verify_id_token(token, client_id)
+                profile["sub"] = auth.resolve_google_identity(profile, self.auth_db_path)
+            except auth.GoogleEmailLinkRequired as exc:
+                self._send_error_json(
+                    HTTPStatus.CONFLICT,
+                    str(exc),
+                    "email_account_link_required",
+                )
+                return False
+            except (ValueError, GoogleAuthError):
+                self._send_error_json(HTTPStatus.UNAUTHORIZED, "Your Google sign-in has expired. Please sign in again.")
+                return False
+        self.user_profile = profile
+        self.db_path, self.uploads_dir = self._user_storage(profile["sub"])
+        return True
+
+    def _email_auth_enabled(self) -> bool:
+        if self.EMAIL_AUTH_ENABLED is not None:
+            return self.EMAIL_AUTH_ENABLED
+        return email_delivery_configured()
+
+    def _google_client_id(self) -> str:
+        return self.GOOGLE_CLIENT_ID or os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+
+    def _auth_base_url(self) -> str:
+        configured = os.environ.get("APP_BASE_URL", "").strip().rstrip("/")
+        if configured:
+            parsed = urlparse(configured)
+            if (
+                not parsed.netloc
+                or parsed.username
+                or parsed.password
+                or parsed.query
+                or parsed.fragment
+                or not (
+                    parsed.scheme == "https"
+                    or parsed.scheme == "http" and parsed.hostname in LOCAL_HOSTS
+                )
+            ):
+                raise RuntimeError("APP_BASE_URL must use HTTPS outside local development.")
+            return configured
+        return f"http://127.0.0.1:{self.server_port}"
+
+    def _verify_id_token(self, token: str, audience: str) -> dict[str, Any]:
+        return verify_google_id_token(token, audience)
+
+    def _parse_activity_date(self, value: Any) -> date | None:
+        if value in (None, ""):
+            return date.today()
+        try:
+            parsed = date.fromisoformat(str(value))
+        except ValueError:
+            return None
+        if parsed.isoformat() != str(value) or abs((parsed - date.today()).days) > 1:
+            return None
+        return parsed
+
+    def _user_storage(self, subject: str) -> tuple[Path, Path]:
+        owner_hash = hashlib.sha256(subject.encode("utf-8")).hexdigest()
+        legacy_path = Path(self.db_path)
+        with db.get_connection(legacy_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT value FROM settings WHERE key = 'auth_owner_hash'").fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('auth_owner_hash', ?)",
+                    (owner_hash,),
+                )
+                row = {"value": owner_hash}
+
+        if row["value"] == owner_hash:
+            return legacy_path, Path(self.uploads_dir)
+
+        user_dir = legacy_path.parent / "users" / owner_hash
+        user_db = user_dir / "planner.db"
+        with _user_storage_lock:
+            if not user_db.exists():
+                db.init_db(user_db)
+        return user_db, user_dir / "uploads"
 
     def _serve_static(self, rel_path: str) -> None:
         target = (STATIC_DIR / rel_path.lstrip("/")).resolve()
@@ -149,11 +450,44 @@ class PlannerHandler(BaseHTTPRequestHandler):
         if path == "/":
             self._serve_static("index.html")
             return
+        if path == "/api/auth/config":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "client_id": self._google_client_id(),
+                    "email_password_enabled": True,
+                    "password_recovery_enabled": self._email_auth_enabled(),
+                },
+            )
+            return
+        if path == "/api/support/config":
+            contact_email = support_contact_email()
+            missing_settings = smtp_missing_settings()
+            if not contact_email:
+                missing_settings.append("CONTACT_EMAIL")
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "support_name": support_contact_name(),
+                    "contact_email": contact_email,
+                    "contact_phone": support_contact_phone(),
+                    "missing_settings": missing_settings,
+                    "form_enabled": not missing_settings,
+                },
+            )
+            return
+        if not self._authenticate_api(path):
+            return
         if path.startswith("/api/files/"):
             self._handle_get_file(path, parsed.query)
             return
         if path == "/api/bootstrap":
-            self._handle_bootstrap()
+            today_value = parse_qs(parsed.query).get("today", [None])[0]
+            local_today = self._parse_activity_date(today_value)
+            if local_today is None:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid local date")
+                return
+            self._handle_bootstrap(local_today)
             return
         if path == "/api/guide":
             guide_path = BASE_DIR / "GUIDE.md"
@@ -175,9 +509,11 @@ class PlannerHandler(BaseHTTPRequestHandler):
             return
         self._send_error_json(HTTPStatus.NOT_FOUND, "Endpoint not found")
 
-    def _handle_bootstrap(self) -> None:
-        cutoff = (date.today() - timedelta(days=13)).isoformat()
+    def _handle_bootstrap(self, local_today: date | None = None) -> None:
+        local_today = local_today or date.today()
+        cutoff = (local_today - timedelta(days=13)).isoformat()
         with db.get_connection(self.db_path) as conn:
+            account_started = db.get_account_started_date(conn, local_today)
             settings = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM settings").fetchall()}
             subjects = db.rows_to_dicts(conn.execute("SELECT * FROM subjects ORDER BY sort_order, id").fetchall())
             slots = db.rows_to_dicts(conn.execute("SELECT * FROM timetable_slots ORDER BY sort_order, id").fetchall())
@@ -200,6 +536,14 @@ class PlannerHandler(BaseHTTPRequestHandler):
             mocks = db.rows_to_dicts(
                 conn.execute("SELECT * FROM mock_tests ORDER BY test_date ASC, id ASC").fetchall()
             )
+            completed_slots = [
+                row["slot_id"]
+                for row in conn.execute(
+                    "SELECT slot_id FROM timetable_completions WHERE activity_date = ?",
+                    (local_today.isoformat(),),
+                ).fetchall()
+            ]
+            stats = db.get_study_stats(conn, local_today, account_started)
 
         self._send_json(
             HTTPStatus.OK,
@@ -214,6 +558,14 @@ class PlannerHandler(BaseHTTPRequestHandler):
                 "syllabus": syllabus,
                 "sessions": sessions,
                 "mocks": mocks,
+                "completed_timetable_slots": completed_slots,
+                "study_stats": stats,
+                "account_started_date": account_started.isoformat(),
+                "user": {
+                    "name": self.user_profile.get("name", ""),
+                    "email": self.user_profile.get("email", ""),
+                    "picture": self.user_profile.get("picture", ""),
+                },
                 "server": {
                     "lan_url": f"http://{get_lan_ip()}:{self.server_port}",
                     "local_url": f"http://127.0.0.1:{self.server_port}",
@@ -257,6 +609,54 @@ class PlannerHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = unquote(urlparse(self.path).path)
 
+        if path in ("/api/support/contact", "/api/support/bug"):
+            remote_address = self.client_address[0] if self.client_address else "unknown"
+            if not allow_auth_attempt(remote_address, path, limit=5):
+                self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "Too many messages. Please wait and try again.")
+                return
+            body = self._read_json_body(MAX_FEEDBACK_BODY_BYTES)
+            if body is None:
+                return
+            self._handle_support_message(path, body)
+            return
+
+        if path == "/api/auth/login":
+            body = self._read_json_body(MAX_AUTH_BODY_BYTES)
+            if body is None:
+                return
+            remote_address = self.client_address[0] if self.client_address else "unknown"
+            email = body.get("email")
+            identity = email if isinstance(email, str) else ""
+            if not allow_auth_attempt(remote_address, path, limit=60):
+                self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "Too many login requests from this network. Please wait and try again.")
+                return
+            if not allow_auth_attempt(remote_address, path, limit=10, identity=identity):
+                self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "Too many attempts for this account. Please wait and try again.")
+                return
+            self._handle_public_auth(path, body)
+            return
+
+        if path in {
+            "/api/auth/signup",
+            "/api/auth/verify",
+            "/api/auth/forgot-password",
+            "/api/auth/reset-password",
+            "/api/auth/google-login",
+            "/api/auth/link-google",
+            "/api/auth/link-email-password",
+        }:
+            remote_address = self.client_address[0] if self.client_address else "unknown"
+            if not allow_auth_attempt(remote_address, path, limit=5):
+                self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "Too many attempts. Please wait and try again.")
+                return
+            body = self._read_json_body(MAX_AUTH_BODY_BYTES)
+            if body is None:
+                return
+            self._handle_public_auth(path, body)
+            return
+
+        if not self._authenticate_api(path):
+            return
         if path == "/api/notes/upload":
             self._handle_upload_note()
             return
@@ -267,6 +667,11 @@ class PlannerHandler(BaseHTTPRequestHandler):
 
         if path == "/api/subjects":
             self._create_subject(body)
+        elif path == "/api/auth/logout":
+            authorization = self.headers.get("Authorization", "")
+            _, _, token = authorization.partition(" ")
+            auth.revoke_session(token.strip(), self.auth_db_path)
+            self._send_json(HTTPStatus.OK, {"ok": True})
         elif path == "/api/timetable/slots":
             self._create_slot(body)
         elif path == "/api/goals":
@@ -285,6 +690,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
             self._create_syllabus_topic(body)
         elif path == "/api/sessions":
             self._create_session(body)
+        elif path == "/api/timetable/completions":
+            self._set_timetable_completion(body)
         elif path == "/api/mocks":
             self._create_mock(body)
         elif path == "/api/preset":
@@ -292,25 +699,280 @@ class PlannerHandler(BaseHTTPRequestHandler):
             if preset not in ("general", "competitive", "coding", "blank"):
                 self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid preset name")
                 return
+            local_today = self._parse_activity_date(body.get("today"))
+            if local_today is None:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid local date")
+                return
             if self.uploads_dir.is_dir():
                 for f in self.uploads_dir.iterdir():
                     if f.is_file():
                         f.unlink(missing_ok=True)
             db.apply_preset(preset, self.db_path)
-            self._handle_bootstrap()
+            self._handle_bootstrap(local_today)
         else:
             self._send_error_json(HTTPStatus.NOT_FOUND, "Endpoint not found")
+
+    def _send_auth_link(self, recipient: str, token: str, query_key: str, purpose: str) -> None:
+        link = f"{self._auth_base_url()}/?{query_key}={quote(token)}"
+        send_auth_email(
+            recipient,
+            f"StudyFlow {purpose}",
+            (
+                f"Use this link to {purpose.lower()} for StudyFlow:\n\n{link}\n\n"
+                "If you did not request this, you can ignore this message."
+            ),
+        )
+
+    def _handle_public_auth(self, path: str, body: dict[str, Any]) -> None:
+        if path in {
+            "/api/auth/google-login",
+            "/api/auth/link-google",
+            "/api/auth/link-email-password",
+        }:
+            credential = body.get("credential")
+            if not isinstance(credential, str) or not credential:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "Google sign-in credential is required.")
+                return
+            try:
+                profile = self._verify_id_token(credential, self._google_client_id())
+            except (ValueError, GoogleAuthError):
+                self._send_error_json(HTTPStatus.UNAUTHORIZED, "Google sign-in could not be verified.")
+                return
+
+            try:
+                if path == "/api/auth/google-login":
+                    profile["sub"] = auth.resolve_google_identity(profile, self.auth_db_path)
+                elif path == "/api/auth/link-google":
+                    linked = auth.link_google_to_email_account(
+                        profile,
+                        str(body.get("password", "")),
+                        self.auth_db_path,
+                    )
+                    if not linked:
+                        self._send_error_json(HTTPStatus.UNAUTHORIZED, "Email or password is incorrect.")
+                        return
+                    profile = linked
+                else:
+                    profile = auth.link_email_password_to_google(
+                        profile,
+                        str(body.get("name", "")),
+                        str(body.get("password", "")),
+                        self.auth_db_path,
+                        expected_email=str(body.get("email", "")),
+                    )
+            except auth.GoogleEmailLinkRequired as exc:
+                self._send_error_json(
+                    HTTPStatus.CONFLICT,
+                    str(exc),
+                    "email_account_link_required",
+                )
+                return
+            except auth.EmailAccountExistsError as exc:
+                self._send_error_json(HTTPStatus.CONFLICT, str(exc), "email_account_exists")
+                return
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+
+            token = auth.issue_session(profile, self.auth_db_path)
+            self._send_json(HTTPStatus.OK, {"token": token, "user": profile})
+            return
+
+        if path == "/api/auth/signup":
+            try:
+                profile = auth.create_email_account(
+                    str(body.get("email", "")),
+                    str(body.get("name", "")),
+                    str(body.get("password", "")),
+                    self.auth_db_path,
+                )
+            except auth.EmailAccountExistsError as exc:
+                self._send_error_json(HTTPStatus.CONFLICT, str(exc), "email_account_exists")
+                return
+            except auth.GoogleAccountExistsError as exc:
+                self._send_error_json(HTTPStatus.CONFLICT, str(exc), "google_account_exists")
+                return
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            token = auth.issue_session(profile, self.auth_db_path)
+            self._send_json(HTTPStatus.CREATED, {"token": token, "user": profile})
+            return
+
+        if path == "/api/auth/login":
+            try:
+                profile = auth.authenticate_password(
+                    str(body.get("email", "")),
+                    str(body.get("password", "")),
+                    self.auth_db_path,
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            if not profile:
+                self._send_error_json(HTTPStatus.UNAUTHORIZED, "Email or password is incorrect.")
+                return
+            token = auth.issue_session(profile, self.auth_db_path)
+            self._send_json(HTTPStatus.OK, {"token": token, "user": profile})
+            return
+
+        if path == "/api/auth/verify":
+            if not auth.verify_email_token(str(body.get("token", "")), self.auth_db_path):
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "This verification link is invalid or has expired.")
+                return
+            self._send_json(HTTPStatus.OK, {"message": "Email verified. You can now sign in."})
+            return
+
+        if path == "/api/auth/forgot-password":
+            if not self._email_auth_enabled():
+                self._send_error_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "Password recovery is unavailable until SMTP is configured.",
+                )
+                return
+            try:
+                email = auth.normalize_email(str(body.get("email", "")))
+                token = auth.create_password_reset_token(email, self.auth_db_path)
+                if token:
+                    self._send_auth_link(email, token, "reset_password", "Reset your password")
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            except (OSError, RuntimeError, smtplib.SMTPException):
+                self._send_error_json(
+                    HTTPStatus.BAD_GATEWAY,
+                    "We could not send the password reset email. Please try again later.",
+                )
+                return
+            self._send_json(
+                HTTPStatus.ACCEPTED,
+                {"message": "If an account exists for that email, a reset link has been sent."},
+            )
+            return
+
+        if path == "/api/auth/reset-password":
+            try:
+                reset = auth.reset_password(
+                    str(body.get("token", "")),
+                    str(body.get("password", "")),
+                    self.auth_db_path,
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            if not reset:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "This password reset link is invalid or has expired.")
+                return
+            self._send_json(HTTPStatus.OK, {"message": "Password changed. Please sign in again."})
+
+    @staticmethod
+    def _feedback_text(
+        body: dict[str, Any],
+        field: str,
+        label: str,
+        max_length: int,
+        required: bool = True,
+    ) -> str:
+        value = body.get(field, "")
+        if not isinstance(value, str):
+            raise ValueError(f"{label} must be text.")
+        value = value.strip()
+        if required and not value:
+            raise ValueError(f"{label} is required.")
+        if len(value) > max_length:
+            raise ValueError(f"{label} must be {max_length} characters or fewer.")
+        return value
+
+    def _handle_support_message(self, path: str, body: dict[str, Any]) -> None:
+        recipient = support_contact_email()
+        if not recipient or not smtp_delivery_configured():
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "Support forms are not configured yet. Please try again later.",
+            )
+            return
+
+        try:
+            name = self._feedback_text(body, "name", "Name", 100, required=path.endswith("/contact"))
+            email = self._feedback_text(body, "email", "Email address", 254, required=path.endswith("/contact"))
+            if email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+                raise ValueError("Enter a valid email address.")
+
+            if path.endswith("/contact"):
+                topic = self._feedback_text(body, "topic", "Topic", 80)
+                if topic not in {"General question", "Account help", "Suggestion", "Other"}:
+                    raise ValueError("Choose a valid message topic.")
+                message = self._feedback_text(body, "message", "Message", 5000)
+                subject = "StudyFlow contact message"
+                content = f"Contact form message\nName: {name}\nReply email: {email}\nTopic: {topic}\n\n{message}"
+            else:
+                title = self._feedback_text(body, "title", "Issue summary", 160)
+                page = self._feedback_text(body, "page", "Area", 80, required=False)
+                description = self._feedback_text(body, "description", "What happened", 5000)
+                steps = self._feedback_text(body, "steps", "Steps to reproduce", 5000, required=False)
+                subject = "StudyFlow bug report"
+                content = (
+                    f"Bug report\nSummary: {title}\nReported by: {name or 'Not provided'}"
+                    f"\nReply email: {email or 'Not provided'}\nArea: {page or 'Not provided'}"
+                    f"\n\nWhat happened:\n{description}\n\nSteps to reproduce:\n{steps or 'Not provided'}"
+                )
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        try:
+            send_auth_email(recipient, subject, content, reply_to=email or None)
+        except smtplib.SMTPAuthenticationError as exc:
+            logging.warning("Support email delivery failed: SMTP authentication rejected (code %s)", exc.smtp_code)
+            self._send_error_json(
+                HTTPStatus.BAD_GATEWAY,
+                "The email provider rejected the SMTP login. Check SMTP_USERNAME and SMTP_PASSWORD on the server, then restart it.",
+                "smtp_auth_failed",
+            )
+            return
+        except smtplib.SMTPSenderRefused as exc:
+            logging.warning("Support email delivery failed: sender rejected (code %s)", exc.smtp_code)
+            self._send_error_json(
+                HTTPStatus.BAD_GATEWAY,
+                "The email provider rejected SMTP_FROM_EMAIL. Verify that address as a sender in your email provider, then restart the server.",
+                "smtp_sender_rejected",
+            )
+            return
+        except smtplib.SMTPRecipientsRefused:
+            logging.warning("Support email delivery failed: configured recipient rejected")
+            self._send_error_json(
+                HTTPStatus.BAD_GATEWAY,
+                "The email provider rejected CONTACT_EMAIL. Check that the support address is correct and can receive mail.",
+                "smtp_recipient_rejected",
+            )
+            return
+        except (OSError, RuntimeError, smtplib.SMTPException) as exc:
+            code = getattr(exc, "smtp_code", None)
+            logging.warning(
+                "Support email delivery failed: %s (SMTP code %s)",
+                type(exc).__name__,
+                code if isinstance(code, int) else "unavailable",
+            )
+            self._send_error_json(
+                HTTPStatus.BAD_GATEWAY,
+                "The email provider could not deliver your message. Check the server's SMTP host and port, confirm the sender is approved, and review the server console for the SMTP error code.",
+                "smtp_delivery_failed",
+            )
+            return
+        self._send_json(HTTPStatus.ACCEPTED, {"message": "Thanks — your message has been sent."})
 
     # ------------------------------------------------------------------ PUT --
     def do_PUT(self) -> None:  # noqa: N802
         path = unquote(urlparse(self.path).path)
+        if not self._authenticate_api(path):
+            return
         body = self._read_json_body()
         if body is None:
             return
 
         if path == "/api/settings":
             with db.get_connection(self.db_path) as conn:
-                for key in ("workspace_title", "exam_name", "exam_date", "streak_days", "theme", "has_seen_guide"):
+                for key in ("workspace_title", "exam_name", "exam_date", "theme", "has_seen_guide"):
                     if key in body:
                         conn.execute(
                             "INSERT INTO settings (key, value) VALUES (?, ?) "
@@ -326,6 +988,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
     # ---------------------------------------------------------------- PATCH --
     def do_PATCH(self) -> None:  # noqa: N802
         path = unquote(urlparse(self.path).path)
+        if not self._authenticate_api(path):
+            return
         body = self._read_json_body()
         if body is None:
             return
@@ -346,6 +1010,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
     # ------------------------------- DELETE ----------------------------------
     def do_DELETE(self) -> None:  # noqa: N802
         path = unquote(urlparse(self.path).path)
+        if not self._authenticate_api(path):
+            return
         item_id = self._parse_trailing_id(path)
         if item_id is None:
             return
@@ -840,18 +1506,93 @@ class PlannerHandler(BaseHTTPRequestHandler):
         subject_id = body.get("subject_id")
         subject_id = int(subject_id) if subject_id not in (None, "", 0) else None
         mode = str(body.get("mode", "focus"))
-        today_str = date.today().isoformat()
+        local_today = self._parse_activity_date(body.get("session_date"))
+        if local_today is None:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid session_date")
+            return
+        today_str = local_today.isoformat()
         now_iso = datetime.now().isoformat(timespec="seconds")
         with db.get_connection(self.db_path) as conn:
             cur = conn.execute(
                 """
-                INSERT INTO study_sessions (subject_id, duration_minutes, mode, session_date, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO study_sessions (subject_id, topic, duration_minutes, mode, session_date, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (subject_id, mins, mode, today_str, now_iso),
+                (subject_id, str(body.get("topic", "")).strip(), mins, mode, today_str, now_iso),
             )
             row = dict(conn.execute("SELECT * FROM study_sessions WHERE id = ?", (cur.lastrowid,)).fetchone())
+            account_started = db.get_account_started_date(conn, local_today)
+            row["study_stats"] = db.get_study_stats(conn, local_today, account_started)
         self._send_json(HTTPStatus.CREATED, row)
+
+    def _set_timetable_completion(self, body: dict[str, Any]) -> None:
+        try:
+            slot_id = int(body.get("slot_id", 0))
+        except (TypeError, ValueError):
+            slot_id = 0
+        if slot_id <= 0 or not isinstance(body.get("completed"), bool):
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "slot_id and a boolean completed value are required")
+            return
+
+        local_today = self._parse_activity_date(body.get("activity_date"))
+        if local_today is None:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid local date")
+            return
+        try:
+            day_index = int(body.get("day_index", local_today.weekday()))
+        except (TypeError, ValueError):
+            day_index = -1
+        if day_index != local_today.weekday():
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "day_index must match activity_date")
+            return
+        today = local_today.isoformat()
+        with db.get_connection(self.db_path) as conn:
+            scheduled_slots = conn.execute(
+                """
+                SELECT slot.id
+                FROM timetable_slots AS slot
+                JOIN timetable_cells AS cell ON cell.slot_id = slot.id
+                WHERE cell.day_index = ? AND (TRIM(cell.title) != '' OR cell.subject_id IS NOT NULL)
+                """,
+                (day_index,),
+            ).fetchall()
+            slot_ids = {row["id"] for row in scheduled_slots}
+            if slot_id not in slot_ids:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "That slot is not scheduled for today.")
+                return
+
+            conn.execute(
+                "INSERT OR IGNORE INTO schedule_day_snapshots (activity_date, required_count) VALUES (?, ?)",
+                (today, len(slot_ids)),
+            )
+            if body["completed"]:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO timetable_completions (activity_date, slot_id, completed_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (today, slot_id, datetime.now().isoformat(timespec="seconds")),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM timetable_completions WHERE activity_date = ? AND slot_id = ?",
+                    (today, slot_id),
+                )
+
+            completed_slots = [
+                row["slot_id"]
+                for row in conn.execute(
+                    "SELECT slot_id FROM timetable_completions WHERE activity_date = ?",
+                    (today,),
+                ).fetchall()
+            ]
+            account_started = db.get_account_started_date(conn, local_today)
+            stats = db.get_study_stats(conn, local_today, account_started)
+
+        self._send_json(
+            HTTPStatus.OK,
+            {"completed_timetable_slots": completed_slots, "study_stats": stats},
+        )
 
     def _create_mock(self, body: dict[str, Any]) -> None:
         title = str(body.get("title", "")).strip()

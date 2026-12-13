@@ -12,6 +12,10 @@ export const state = {
   notes: [],
   syllabus: [],
   sessions: [],
+  studyStats: { focus_streak_days: 0, schedule_streak_days: 0, study_history: [] },
+  accountStartedDate: "",
+  completedTimetableSlots: [],
+  user: null,
   mocks: [],
   server: { lan_url: "", local_url: "" },
   ui: {
@@ -22,6 +26,7 @@ export const state = {
     selectedFolderId: null,
     notesSearch: "",
     syllabusSubjectFilter: "all",
+    studyHistoryExpanded: false,
   },
 };
 

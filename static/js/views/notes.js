@@ -115,7 +115,7 @@ export function renderNotes(root, actionsEl, rerender) {
             ${tagsHtml ? `<div style="display:flex;flex-wrap:wrap;gap:5px;">${tagsHtml}</div>` : ""}
             <div style="display:flex;gap:8px;margin-top:auto;padding-top:4px;">
               <button class="btn btn-secondary btn-sm note-preview" data-id="${n.id}" style="flex:1;">${icon("eye", 14)} Open</button>
-              ${isFile ? `<a class="btn btn-secondary btn-sm" href="/api/files/${n.id}?download=1">${icon("download", 14)}</a>` : ""}
+              ${isFile ? `<button class="btn btn-secondary btn-sm note-download" data-id="${n.id}" type="button" aria-label="Download ${esc(n.file_name)}">${icon("download", 14)}</button>` : ""}
             </div>
           </div>
         `;
@@ -301,9 +301,31 @@ export function renderNotes(root, actionsEl, rerender) {
 
   // Note card buttons
   root.querySelectorAll(".note-preview").forEach((btn) => {
-    btn.onclick = () => {
+    btn.onclick = async () => {
       const note = state.notes.find((n) => Number(n.id) === Number(btn.dataset.id));
-      if (note) openNotePreviewModal(note, rerender);
+      if (!note) return;
+      try {
+        await openNotePreviewModal(note, rerender);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
+  });
+  root.querySelectorAll(".note-download").forEach((btn) => {
+    btn.onclick = async () => {
+      const note = state.notes.find((item) => Number(item.id) === Number(btn.dataset.id));
+      if (!note) return;
+      try {
+        const file = await api.getNoteFile(note.id);
+        const url = URL.createObjectURL(file);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = note.file_name;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (err) {
+        toast(err.message, "error");
+      }
     };
   });
   root.querySelectorAll(".note-rev-toggle").forEach((btn) => {
@@ -509,15 +531,16 @@ function openUploadDetailsModal(file, defaultFolderId, rerender) {
   );
 }
 
-function openNotePreviewModal(note, rerender) {
+async function openNotePreviewModal(note, rerender) {
   if (note.item_type === "file") {
     const isImg = (note.mime_type || "").startsWith("image/");
     const isPdf = (note.mime_type || "").includes("pdf");
-    const fileUrl = `/api/files/${note.id}`;
+    const file = await api.getNoteFile(note.id);
+    const fileUrl = URL.createObjectURL(file);
     let previewBody = `
       <div style="padding:24px;text-align:center;background:var(--surface-2);border-radius:12px;">
         <p style="margin-bottom:12px;">Preview is not embedded for this file type (${esc(note.file_name)}).</p>
-        <a class="btn btn-primary" href="${fileUrl}?download=1">${icon("download", 15)} Download File</a>
+        <a class="btn btn-primary" href="${fileUrl}" download="${esc(note.file_name)}">${icon("download", 15)} Download File</a>
       </div>
     `;
     if (isImg) {
@@ -525,18 +548,27 @@ function openNotePreviewModal(note, rerender) {
     } else if (isPdf) {
       previewBody = `<iframe src="${fileUrl}" style="width:100%;height:68vh;border:1px solid var(--border);border-radius:12px;"></iframe>`;
     }
-    openModal(
+    const close = openModal(
       note.title,
       `
       <div style="display:flex;flex-direction:column;gap:12px;">
         <div style="font-size:12px;color:var(--text-muted);display:flex;justify-content:space-between;align-items:center;">
           <span>Folder: ${esc(getFolderPath(note.folder_id))} • ${formatBytes(note.file_size)}</span>
-          <a class="btn btn-secondary btn-sm" href="${fileUrl}?download=1">${icon("download", 14)} Download</a>
+          <a class="btn btn-secondary btn-sm" href="${fileUrl}" download="${esc(note.file_name)}">${icon("download", 14)} Download</a>
         </div>
         ${previewBody}
       </div>
     `
     );
+    const modalRoot = document.getElementById("modal-root");
+    const dispose = () => {
+      close();
+      URL.revokeObjectURL(fileUrl);
+    };
+    document.getElementById("modal-close-btn").onclick = dispose;
+    modalRoot.onclick = (event) => {
+      if (event.target === modalRoot) dispose();
+    };
     return;
   }
 

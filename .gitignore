@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+/data/auth.db
+/data/auth.db-shm
+/data/auth.db-wal
+/data/planner.db
+/data/users/
+/data/uploads/

@@ -1,23 +1,38 @@
-import { api } from "./api.js";
+import { api, setAccessToken } from "./api.js";
 import { hydrateIcons, icon } from "./icons.js";
-import { daysUntil, esc, getSubject, openModal, state, toast } from "./state.js";
+import { esc, getSubject, openModal, state, toast, todayIso } from "./state.js";
 import { renderDashboard } from "./views/dashboard.js";
 import { renderGoals } from "./views/goals.js";
 import { renderMocks } from "./views/mocks.js";
 import { renderNotes } from "./views/notes.js";
 import { renderSyllabus } from "./views/syllabus.js";
+import { renderSupport } from "./views/support.js";
 import { renderTimetable } from "./views/timetable.js";
 import { renderTodos } from "./views/todos.js";
 
 const VIEW_META = {
-  dashboard: { title: "Dashboard", subtitle: "Your daily study mission brief" },
-  timetable: { title: "Study Timetable", subtitle: "Design your grid and view it in vibrant colour" },
-  goals: { title: "Goals Tracker", subtitle: "Daily, Weekly, and Monthly milestones with checkboxes" },
-  todos: { title: "To-Do List", subtitle: "Capture study tasks by priority" },
-  notes: { title: "Notes Vault", subtitle: "Organize nested folders, Markdown notes & uploads" },
-  syllabus: { title: "Syllabus & Revision", subtitle: "Chapter mastery and spaced repetition queue" },
-  mocks: { title: "Test & Mock Tracker", subtitle: "Track scores, accuracy, and weak topics" },
+  dashboard: { title: "Dashboard", subtitle: "A clear view of your study day" },
+  timetable: { title: "Timetable", subtitle: "Plan study time around your week" },
+  goals: { title: "Goals", subtitle: "Make steady progress toward your targets" },
+  todos: { title: "To-Do List", subtitle: "Keep your next steps in one place" },
+  notes: { title: "Notes Vault", subtitle: "Your notes and study files" },
+  syllabus: { title: "Syllabus & Revision", subtitle: "Track topics and review dates" },
+  mocks: { title: "Test Tracker", subtitle: "Review scores and areas to improve" },
+  contact: { title: "Contact Us", subtitle: "Get in touch with the StudyFlow team" },
+  bug: { title: "Report a Bug", subtitle: "Help us make StudyFlow better" },
 };
+
+const ACCESS_TOKEN_KEY = "studyflow-access-token";
+const LEGACY_GOOGLE_TOKEN_KEY = "studyflow-google-id-token";
+const THEME_STORAGE_KEY = "studyflow-theme";
+let googleClientId = "";
+let authSetupMessage = "";
+let googleButtonRendered = false;
+let passwordRecoveryEnabled = false;
+let passwordResetToken = "";
+let activeAuthMode = "login";
+let pendingGoogleCredential = "";
+let pendingPasswordLink = null;
 
 // Persistent Focus Timer state (supports hours, minutes, seconds!)
 const timer = {
@@ -27,6 +42,7 @@ const timer = {
   running: false,
   intervalId: null,
   subjectId: null,
+  customTopic: "",
 };
 
 function formatHMS(totalSec) {
@@ -54,19 +70,6 @@ function renderSidebarWidgets() {
   if (brandEl) brandEl.textContent = title;
   document.title = `${title} — Interactive Study Planner`;
 
-  const days = daysUntil(state.settings.exam_date);
-  const cd = document.getElementById("sidebar-countdown");
-  cd.innerHTML = `
-    <div class="countdown-top">
-      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(state.settings.exam_name || "My Target Goal")}</span>
-      <span>🔥 ${esc(state.settings.streak_days || "1")}d</span>
-    </div>
-    <div class="countdown-days">${days !== null ? `${Math.max(0, days)} Days Left` : "Set Date"}</div>
-    <div class="countdown-meta">
-      <span>Target: ${esc(state.settings.exam_date || "Not set")}</span>
-    </div>
-  `;
-
   const pendingGoals = state.goals.filter((g) => !g.completed).length;
   const pendingTodos = state.todos.filter((t) => !t.completed).length;
   document.getElementById("nav-goals-badge").textContent = pendingGoals ? String(pendingGoals) : "";
@@ -79,6 +82,7 @@ function renderMiniTimer() {
   const el = document.getElementById("mini-timer");
   el.classList.toggle("is-running", timer.running);
   const subj = timer.subjectId ? getSubject(timer.subjectId) : null;
+  const focusLabel = timer.customTopic || subj?.name || "General Study";
   const presets = [
     { key: "25m", label: "25m", secs: 25 * 60 },
     { key: "50m", label: "50m", secs: 50 * 60 },
@@ -101,27 +105,26 @@ function renderMiniTimer() {
       ${presets
         .map(
           (p) => `
-          <button type="button" class="timer-chip ${timer.presetKey === p.key ? "active" : ""}" data-tpreset="${p.key}" data-secs="${p.secs ?? ""}">
+          <button type="button" class="timer-chip ${timer.presetKey === p.key ? "active" : ""}" data-tpreset="${p.key}" data-secs="${p.secs ?? ""}" ${timer.running ? "disabled" : ""}>
             ${p.label}
           </button>`
         )
         .join("")}
     </div>
 
-    <button type="button" id="timer-subj-picker" class="timer-subj-btn">
+    <button type="button" id="timer-subj-picker" class="timer-subj-btn" ${timer.running ? "disabled" : ""}>
       <span style="display:flex;align-items:center;gap:7px;overflow:hidden;">
         <span style="width:9px;height:9px;border-radius:50%;background:${subj ? esc(subj.color) : "var(--primary)"};flex-shrink:0;"></span>
-        <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${subj ? esc(subj.name) : "General Study"}</span>
+        <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(focusLabel)}</span>
       </span>
       <span style="font-size:11px;color:var(--text-muted);">Change</span>
     </button>
 
     <div class="mini-timer-controls">
       <button id="timer-toggle" class="btn btn-primary btn-sm" style="flex:1;">
-        ${timer.running ? icon("pause", 13) : icon("play", 13)} ${timer.running ? "Pause" : "Start"}
+        ${timer.running ? icon("checkSquare", 13) : icon("play", 13)} ${timer.running ? "Finish & Save" : "Start"}
       </button>
-      <button id="timer-reset" class="btn btn-secondary btn-sm" title="Reset">${icon("refresh", 13)}</button>
-      <button id="timer-log-now" class="btn btn-success btn-sm" title="Log session now">Log</button>
+      <button id="timer-reset" class="btn btn-secondary btn-sm" title="${timer.running ? "Discard session and reset" : "Reset"}">${icon("refresh", 13)}</button>
     </div>
   `;
 
@@ -142,20 +145,15 @@ function renderMiniTimer() {
 
   document.getElementById("timer-subj-picker").onclick = () => openTimerSubjectModal();
 
-  document.getElementById("timer-toggle").onclick = () => {
-    if (timer.running) stopTimer();
-    else startTimer();
-    renderMiniTimer();
+  document.getElementById("timer-toggle").onclick = async () => {
+    if (timer.running) {
+      await finishTimer();
+    } else {
+      startTimer();
+      renderMiniTimer();
+    }
   };
   document.getElementById("timer-reset").onclick = () => {
-    stopTimer();
-    timer.secondsLeft = timer.totalSeconds;
-    renderMiniTimer();
-  };
-  document.getElementById("timer-log-now").onclick = async () => {
-    const elapsedSecs = timer.totalSeconds - timer.secondsLeft;
-    const mins = Math.max(1, Math.round((elapsedSecs > 30 ? elapsedSecs : timer.totalSeconds) / 60));
-    await logTimerSession(mins);
     stopTimer();
     timer.secondsLeft = timer.totalSeconds;
     renderMiniTimer();
@@ -252,6 +250,10 @@ function openTimerSubjectModal() {
         <span style="width:10px;height:10px;border-radius:50%;background:var(--primary);"></span>
         General Study (No specific subject)
       </button>
+      <button type="button" class="btn btn-secondary timer-pick-subj" data-custom-topic="1" style="justify-content:flex-start;">
+        <span style="width:10px;height:10px;border-radius:50%;background:#7c3aed;"></span>
+        Enter a custom topic…
+      </button>
       ${state.subjects
         .map(
           (s) => `
@@ -266,11 +268,46 @@ function openTimerSubjectModal() {
     (close) => {
       document.querySelectorAll(".timer-pick-subj").forEach((btn) => {
         btn.onclick = () => {
+          if (btn.dataset.customTopic) {
+            close();
+            openCustomStudyTopicModal();
+            return;
+          }
           timer.subjectId = btn.dataset.id ? Number(btn.dataset.id) : null;
+          timer.customTopic = "";
           close();
           renderMiniTimer();
         };
       });
+    }
+  );
+}
+
+function openCustomStudyTopicModal() {
+  openModal(
+    "Set Current Study Topic",
+    `
+      <form id="custom-study-topic-form" style="display:flex;flex-direction:column;gap:12px;">
+        <label for="custom-study-topic" style="font-size:12px;font-weight:700;">What are you studying right now?</label>
+        <input class="input" id="custom-study-topic" maxlength="80" value="${esc(timer.customTopic)}" placeholder="e.g. Integration by parts" required />
+        <div style="display:flex;justify-content:flex-end;">
+          <button class="btn btn-primary" type="submit">Use This Topic</button>
+        </div>
+      </form>
+    `,
+    (close) => {
+      document.getElementById("custom-study-topic-form").onsubmit = (event) => {
+        event.preventDefault();
+        const topic = document.getElementById("custom-study-topic").value.trim();
+        if (!topic) {
+          toast("Enter a topic name first.", "error");
+          return;
+        }
+        timer.subjectId = null;
+        timer.customTopic = topic;
+        close();
+        renderMiniTimer();
+      };
     }
   );
 }
@@ -286,11 +323,24 @@ function startTimer() {
     } else {
       stopTimer();
       const mins = Math.max(1, Math.round(timer.totalSeconds / 60));
-      await logTimerSession(mins);
       timer.secondsLeft = timer.totalSeconds;
+      await logTimerSession(mins);
       renderMiniTimer();
     }
   }, 1000);
+}
+
+async function finishTimer() {
+  const elapsedSecs = timer.totalSeconds - timer.secondsLeft;
+  stopTimer();
+  timer.secondsLeft = timer.totalSeconds;
+  if (elapsedSecs < 30) {
+    toast("Run the focus timer for at least 30 seconds before finishing a session.", "error");
+    renderMiniTimer();
+    return;
+  }
+  await logTimerSession(Math.max(1, Math.round(elapsedSecs / 60)));
+  renderMiniTimer();
 }
 
 function stopTimer() {
@@ -303,17 +353,56 @@ function stopTimer() {
 
 async function logTimerSession(mins) {
   try {
-    const created = await api.createSession({
+    const result = await api.createSession({
       subject_id: timer.subjectId,
+      topic: timer.customTopic,
       duration_minutes: mins,
       mode: "focus",
+      session_date: todayIso(),
     });
+    const { study_stats: stats, ...created } = result;
     state.sessions.push(created);
-    toast(`Logged ${mins} mins of focused study!`, "success");
-    if (state.view === "dashboard") renderCurrentView();
+    if (stats) state.studyStats = stats;
+    if (state.view === "dashboard" || state.view === "goals") renderCurrentView();
+    else renderSidebarWidgets();
+    showFocusKudos(mins);
   } catch (err) {
     toast(err.message, "error");
   }
+}
+
+function showFocusKudos(minutes) {
+  const messages = [
+    "Small steps, repeated daily, become remarkable progress.",
+    "You showed up for yourself. Keep that momentum going.",
+    "Every focused session is a vote for the goals you care about.",
+  ];
+  const message = messages[(new Date().getDate() + minutes) % messages.length];
+  openModal(
+    "Focus session complete!",
+    `
+      <div style="display:flex;flex-direction:column;align-items:center;gap:12px;padding:12px;text-align:center;">
+        <div style="font-size:42px;" aria-hidden="true">🎉</div>
+        <h2 style="margin:0;font-size:21px;">Congratulations — ${minutes} focused ${minutes === 1 ? "minute" : "minutes"} logged!</h2>
+        <p style="margin:0;color:var(--text-muted);">${esc(message)}</p>
+        <p style="margin:0;font-size:12px;color:var(--text-muted);">Your daily study time and focus streak have been updated.</p>
+        <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:4px;">
+          <button class="btn btn-secondary" id="kudos-view-progress" type="button">View study progress</button>
+          <button class="btn btn-primary" id="kudos-view-goals" type="button">Back to goals</button>
+        </div>
+      </div>
+    `,
+    (close) => {
+      document.getElementById("kudos-view-progress").onclick = () => {
+        close();
+        navigate("dashboard");
+      };
+      document.getElementById("kudos-view-goals").onclick = () => {
+        close();
+        navigate("goals");
+      };
+    }
+  );
 }
 
 function navigate(view) {
@@ -323,6 +412,8 @@ function navigate(view) {
   });
   document.getElementById("sidebar").classList.remove("open");
   document.getElementById("sidebar-backdrop").classList.add("hidden");
+  document.getElementById("btn-menu").setAttribute("aria-expanded", "false");
+  document.getElementById("btn-menu").setAttribute("aria-label", "Open navigation menu");
   renderCurrentView();
 }
 
@@ -343,13 +434,45 @@ function renderCurrentView() {
   else if (state.view === "notes") renderNotes(root, actionsEl, rerender);
   else if (state.view === "syllabus") renderSyllabus(root, actionsEl, rerender);
   else if (state.view === "mocks") renderMocks(root, actionsEl, rerender);
+  else if (state.view === "contact") renderSupport(root, actionsEl, "contact");
+  else if (state.view === "bug") renderSupport(root, actionsEl, "bug");
 }
 
-function applyTheme(theme) {
-  const isDark = theme === "dark";
+function getSavedTheme() {
+  const theme = localStorage.getItem(THEME_STORAGE_KEY);
+  return theme === "dark" || theme === "light" ? theme : null;
+}
+
+function applyTheme(theme, persist = true) {
+  const currentTheme = theme === "dark" ? "dark" : "light";
+  const isDark = currentTheme === "dark";
   document.body.classList.toggle("dark", isDark);
-  const label = document.getElementById("theme-label");
-  if (label) label.textContent = isDark ? "Light" : "Dark";
+  if (persist) localStorage.setItem(THEME_STORAGE_KEY, currentTheme);
+  document.querySelectorAll("[data-theme-toggle]").forEach((button) => {
+    const action = isDark ? "Switch to light theme" : "Switch to dark theme";
+    button.setAttribute("aria-label", action);
+    button.setAttribute("aria-pressed", String(isDark));
+    button.title = action;
+    const themeIcon = button.querySelector("[data-theme-icon]");
+    if (themeIcon) themeIcon.innerHTML = icon(isDark ? "sun" : "moon", 17);
+  });
+}
+
+async function saveThemeToAccount(theme) {
+  try {
+    await api.updateSettings({ theme });
+  } catch (error) {
+    toast(`Theme changed on this device but could not be saved to your account: ${error.message}`, "error");
+  }
+}
+
+function toggleTheme() {
+  const next = document.body.classList.contains("dark") ? "light" : "dark";
+  applyTheme(next);
+  if (state.user) {
+    state.settings.theme = next;
+    void saveThemeToAccount(next);
+  }
 }
 
 function openGuideModal(markSeen = false) {
@@ -366,7 +489,7 @@ function openGuideModal(markSeen = false) {
     `
     <div style="display:flex;flex-direction:column;gap:10px;">
       <p style="margin:0 0 4px;font-size:13.5px;color:var(--text-muted);">
-        Built for any exam, degree, or personal learning goal. Everything is saved locally in SQLite and fully customizable. (A full copy of these directions also lives in <strong>Notes Vault → Start Here — Guide</strong> and <code>GUIDE.md</code>.)
+        Built for any exam, degree, or personal learning goal. Your planner is saved in a private SQLite database for your Google account. (A full copy of these directions also lives in <strong>Notes Vault → Start Here — Guide</strong> and <code>GUIDE.md</code>.)
       </p>
       ${steps
         .map(
@@ -428,10 +551,6 @@ function openSettingsModal() {
             <label style="font-size:12px;font-weight:700;">Target Date</label>
             <input class="input" type="date" name="exam_date" value="${esc(state.settings.exam_date || "")}" />
           </div>
-          <div>
-            <label style="font-size:12px;font-weight:700;">Current Study Streak (Days)</label>
-            <input class="input" type="number" min="0" name="streak_days" value="${esc(state.settings.streak_days || "1")}" />
-          </div>
         </div>
         <div style="display:flex;justify-content:flex-end;">
           <button class="btn btn-primary" type="submit">Save Workspace Details</button>
@@ -439,7 +558,7 @@ function openSettingsModal() {
       </form>
 
       <div style="border-top:1.5px dashed var(--border);padding-top:14px;">
-        <div style="font-size:12px;font-weight:800;color:var(--text-muted);margin-bottom:8px;">SWITCH STARTER TEMPLATE (RELOADS SAMPLE STRUCTURE)</div>
+        <div style="font-size:12px;font-weight:800;color:var(--text-muted);margin-bottom:8px;">SWITCH STARTER TEMPLATE (REPLACES SUBJECTS AND TIMETABLE)</div>
         <div class="preset-grid">
           <button type="button" class="preset-btn" data-preset="general">
             <div style="font-weight:800;font-size:13.5px;">General Study / College</div>
@@ -462,12 +581,12 @@ function openSettingsModal() {
 
       <div style="padding:12px;background:var(--surface-2);border:1.5px solid var(--border);border-radius:14px;font-size:12.5px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
         <div>
-          <div style="font-weight:800;">Open on Phone (Same Wi-Fi)</div>
+          <div style="font-weight:800;">Network Address (Google sign-in on phones needs HTTPS)</div>
           <code style="display:inline-block;margin-top:4px;padding:3px 8px;background:var(--surface-solid);border-radius:6px;border:1px solid var(--border);font-weight:700;">
             ${esc(state.server.lan_url || state.server.local_url)}
           </code>
         </div>
-        <a class="btn btn-secondary btn-sm" href="/api/export">${icon("download", 14)} Export JSON Backup</a>
+        <button class="btn btn-secondary btn-sm" type="button" id="btn-export-backup">${icon("download", 14)} Export JSON Backup</button>
       </div>
     </div>
   `,
@@ -479,7 +598,6 @@ function openSettingsModal() {
           workspace_title: fd.get("workspace_title").trim() || "StudyFlow",
           exam_name: fd.get("exam_name").trim() || "My Target Goal",
           exam_date: fd.get("exam_date"),
-          streak_days: fd.get("streak_days"),
         };
         try {
           await api.updateSettings(payload);
@@ -487,6 +605,20 @@ function openSettingsModal() {
           toast("Workspace updated!", "success");
           close();
           renderCurrentView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      };
+
+      document.getElementById("btn-export-backup").onclick = async () => {
+        try {
+          const backup = await api.exportBackup();
+          const url = URL.createObjectURL(backup);
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = "studyflow-planner-backup.json";
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
         } catch (err) {
           toast(err.message, "error");
         }
@@ -510,8 +642,388 @@ function openSettingsModal() {
   );
 }
 
+function showAuthMessage(message) {
+  document.getElementById("auth-dialog-message").textContent = message;
+}
+
+function updateEmailAuthNotice() {
+  const notice = document.getElementById("email-auth-note");
+  const needsEmailSetup = activeAuthMode === "forgot" && !passwordRecoveryEnabled;
+  notice.textContent = needsEmailSetup
+    ? "Password recovery is temporarily unavailable because email delivery is not configured. You can still sign in and create an account."
+    : "";
+  notice.classList.toggle("hidden", !needsEmailSetup);
+}
+
+function renderGoogleButton() {
+  if (
+    !googleClientId ||
+    googleButtonRendered ||
+    !window.google?.accounts?.id ||
+    document.getElementById("auth-dialog").classList.contains("hidden")
+  ) {
+    return;
+  }
+  window.google.accounts.id.renderButton(document.getElementById("google-signin-button"), {
+    theme: "outline",
+    size: "large",
+    text: "continue_with",
+    shape: "pill",
+    width: 280,
+  });
+  googleButtonRendered = true;
+}
+
+function setAuthMode(mode) {
+  activeAuthMode = mode;
+  const modes = {
+    login: ["email-login-form", "Welcome back", "Sign in to your private study space."],
+    signup: ["email-signup-form", "Create your account", "Make a planner that fits the way you study."],
+    "link-google": ["link-google-form", "Link your Google account", "Confirm your StudyFlow password to connect the same planner."],
+    "link-email-password": ["email-signup-form", "Add password sign-in", "Sign in with Google once to add a password to this same planner."],
+    forgot: ["forgot-password-form", "Reset your password", "We’ll send a secure reset link if the account exists."],
+    reset: ["reset-password-form", "Choose a new password", "Choose a new password to secure your account."],
+  };
+  const [formId, title, copy] = modes[mode] || modes.login;
+  document.getElementById("auth-dialog-title").textContent = title;
+  document.querySelector(".auth-panel-copy").textContent = copy;
+
+  for (const id of ["email-login-form", "email-signup-form", "link-google-form", "forgot-password-form", "reset-password-form"]) {
+    document.getElementById(id).classList.toggle("hidden", id !== formId);
+  }
+  const showTabs = mode === "login" || mode === "signup";
+  document.getElementById("auth-tabs").classList.toggle("hidden", !showTabs);
+  const showProviders = showTabs || mode === "link-email-password";
+  document.getElementById("auth-provider-options").classList.toggle("hidden", !showProviders);
+  const signupHint = document.getElementById("email-signup-hint");
+  signupHint.textContent =
+    mode === "link-email-password"
+      ? "Continue with Google below to add password sign-in to the existing planner."
+      : "Use at least 12 characters. Your account opens as soon as you sign up.";
+  document
+    .querySelector("#email-signup-form button[type=submit]")
+    .classList.toggle("hidden", mode === "link-email-password");
+  document.querySelectorAll("[data-auth-tab]").forEach((tab) => {
+    const active = tab.dataset.authTab === mode;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", String(active));
+  });
+  updateEmailAuthNotice();
+  showAuthMessage(authSetupMessage);
+  renderGoogleButton();
+}
+
+function openAuthDialog(mode = "login") {
+  document.getElementById("auth-dialog").classList.remove("hidden");
+  setAuthMode(mode);
+  const formId = {
+    login: "email-login-form",
+    signup: "email-signup-form",
+    "link-google": "link-google-form",
+    "link-email-password": "email-signup-form",
+    forgot: "forgot-password-form",
+    reset: "reset-password-form",
+  }[mode];
+  document.querySelector(`#${formId} input`)?.focus();
+}
+
+function openPublicSupport(page) {
+  const title = page === "contact" ? "Contact Us" : "Report a Bug";
+  openModal(
+    title,
+    `<div class="app-shell public-support-shell"><div id="public-support-root"></div></div>`,
+    () => renderSupport(document.getElementById("public-support-root"), null, page)
+  );
+}
+
+function closeAuthDialog() {
+  document.getElementById("auth-dialog").classList.add("hidden");
+  pendingGoogleCredential = "";
+  pendingPasswordLink = null;
+}
+
+function clearStoredAccessToken() {
+  sessionStorage.removeItem(ACCESS_TOKEN_KEY);
+  sessionStorage.removeItem(LEGACY_GOOGLE_TOKEN_KEY);
+  setAccessToken("");
+}
+
+function clearAuthLinkFromUrl() {
+  const url = new URL(window.location.href);
+  url.searchParams.delete("verify_email");
+  url.searchParams.delete("reset_password");
+  window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+async function handleAuthLink() {
+  const url = new URL(window.location.href);
+  const verificationToken = url.searchParams.get("verify_email");
+  const resetToken = url.searchParams.get("reset_password");
+  if (verificationToken) {
+    openAuthDialog("login");
+    try {
+      const result = await api.verifyEmail(verificationToken);
+      showAuthMessage(result.message);
+    } catch (err) {
+      showAuthMessage(err.message || "Email verification failed.");
+    }
+    clearAuthLinkFromUrl();
+    return true;
+  }
+  if (resetToken) {
+    passwordResetToken = resetToken;
+    openAuthDialog("reset");
+    clearAuthLinkFromUrl();
+    return true;
+  }
+  return false;
+}
+
+async function completeAuthentication(token) {
+  sessionStorage.setItem(ACCESS_TOKEN_KEY, token);
+  sessionStorage.removeItem(LEGACY_GOOGLE_TOKEN_KEY);
+  setAccessToken(token);
+  showAuthMessage("Signing in and loading your planner…");
+  try {
+    await loadPlanner();
+  } catch (err) {
+    clearStoredAccessToken();
+    showSignInScreen();
+    openAuthDialog("login");
+    showAuthMessage(err.message || "Sign-in failed. Please try again.");
+  }
+}
+
+async function handleGoogleCredential(credential) {
+  if (activeAuthMode === "link-email-password") {
+    if (!pendingPasswordLink) {
+      showAuthMessage("Enter your email and password details first, then continue with Google.");
+      return;
+    }
+    try {
+      const result = await api.linkEmailPassword({
+        ...pendingPasswordLink,
+        credential,
+      });
+      pendingPasswordLink = null;
+      await completeAuthentication(result.token);
+    } catch (err) {
+      showAuthMessage(err.message || "Unable to link password sign-in.");
+    }
+    return;
+  }
+
+  try {
+    const result = await api.googleLogin({ credential });
+    await completeAuthentication(result.token);
+  } catch (err) {
+    if (err.code === "email_account_link_required") {
+      pendingGoogleCredential = credential;
+      setAuthMode("link-google");
+      showAuthMessage("Enter your existing StudyFlow password to connect this Google account.");
+      return;
+    }
+    showAuthMessage(err.message || "Google sign-in failed. Please try again.");
+  }
+}
+
+function initAuthDialog() {
+  document.querySelectorAll("[data-public-support]").forEach((trigger) => {
+    trigger.onclick = (event) => {
+      event.preventDefault();
+      openPublicSupport(trigger.dataset.publicSupport);
+    };
+  });
+  document.querySelectorAll("[data-auth-open]").forEach((trigger) => {
+    trigger.onclick = (event) => {
+      event.preventDefault();
+      openAuthDialog(trigger.dataset.authOpen);
+    };
+  });
+  document.querySelectorAll("[data-auth-close]").forEach((trigger) => {
+    trigger.onclick = closeAuthDialog;
+  });
+  document.querySelectorAll("[data-auth-tab]").forEach((tab) => {
+    tab.onclick = () => setAuthMode(tab.dataset.authTab);
+  });
+  document.querySelectorAll("[data-auth-mode]").forEach((button) => {
+    button.onclick = () => setAuthMode(button.dataset.authMode);
+  });
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeAuthDialog();
+  });
+
+  document.getElementById("email-login-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    try {
+      const result = await api.emailLogin({
+        email: form.get("email"),
+        password: form.get("password"),
+      });
+      await completeAuthentication(result.token);
+    } catch (err) {
+      showAuthMessage(err.message || "Unable to sign in.");
+    }
+  };
+
+  document.getElementById("email-signup-form").onsubmit = async (event) => {
+    event.preventDefault();
+    if (activeAuthMode === "link-email-password") return;
+    const form = new FormData(event.currentTarget);
+    const password = String(form.get("password") || "");
+    if (password !== form.get("confirm_password")) {
+      showAuthMessage("The passwords do not match.");
+      return;
+    }
+    try {
+      const result = await api.emailSignup({
+        name: form.get("name"),
+        email: form.get("email"),
+        password,
+      });
+      await completeAuthentication(result.token);
+    } catch (err) {
+      if (err.code === "google_account_exists") {
+        pendingPasswordLink = {
+          name: String(form.get("name") || ""),
+          email: String(form.get("email") || ""),
+          password,
+        };
+        setAuthMode("link-email-password");
+        showAuthMessage("This email already has a Google planner. Continue with Google to add password sign-in to that same planner.");
+        return;
+      }
+      showAuthMessage(err.message || "Unable to create the account.");
+    }
+  };
+
+  document.getElementById("link-google-form").onsubmit = async (event) => {
+    event.preventDefault();
+    if (!pendingGoogleCredential) {
+      showAuthMessage("Please start Google sign-in again to continue linking.");
+      return;
+    }
+    const form = new FormData(event.currentTarget);
+    try {
+      const result = await api.linkGoogle({
+        credential: pendingGoogleCredential,
+        password: form.get("password"),
+      });
+      pendingGoogleCredential = "";
+      await completeAuthentication(result.token);
+    } catch (err) {
+      showAuthMessage(err.message || "Unable to link Google sign-in.");
+    }
+  };
+
+  document.getElementById("forgot-password-form").onsubmit = async (event) => {
+    event.preventDefault();
+    if (!passwordRecoveryEnabled) {
+      updateEmailAuthNotice();
+      return;
+    }
+    const form = new FormData(event.currentTarget);
+    try {
+      const result = await api.requestPasswordReset(form.get("email"));
+      showAuthMessage(result.message);
+    } catch (err) {
+      showAuthMessage(err.message || "Unable to request a reset link.");
+    }
+  };
+
+  document.getElementById("reset-password-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const password = String(form.get("password") || "");
+    if (password !== form.get("confirm_password")) {
+      showAuthMessage("The passwords do not match.");
+      return;
+    }
+    try {
+      const result = await api.resetPassword(passwordResetToken, password);
+      passwordResetToken = "";
+      clearAuthLinkFromUrl();
+      setAuthMode("login");
+      showAuthMessage(result.message);
+    } catch (err) {
+      showAuthMessage(err.message || "Unable to reset the password.");
+    }
+  };
+}
+
+function showSignInScreen() {
+  document.querySelector(".app-shell").classList.add("hidden");
+  document.getElementById("auth-screen").classList.remove("hidden");
+}
+
+async function loadPlanner() {
+  const data = await api.bootstrap();
+  Object.assign(state, data);
+  state.studyStats = data.study_stats;
+  state.completedTimetableSlots = data.completed_timetable_slots;
+  state.accountStartedDate = data.account_started_date;
+  const accountTheme = data.settings.theme === "dark" ? "dark" : "light";
+  const savedTheme = getSavedTheme();
+  const theme = savedTheme || accountTheme;
+  state.settings.theme = theme;
+  applyTheme(theme);
+  if (savedTheme && savedTheme !== accountTheme) void saveThemeToAccount(theme);
+  closeAuthDialog();
+  document.getElementById("auth-screen").classList.add("hidden");
+  document.querySelector(".app-shell").classList.remove("hidden");
+  renderAccountActions();
+  renderCurrentView();
+
+  if (state.settings.has_seen_guide === "0") {
+    openGuideModal(true);
+  }
+}
+
+function renderAccountActions() {
+  const account = document.getElementById("account-actions");
+  account.innerHTML = `
+    <span class="account-email" title="${esc(state.user?.email || "")}">${esc(state.user?.name || state.user?.email || "Signed in")}</span>
+    <button class="btn btn-ghost btn-sm" id="btn-sign-out" type="button">Sign out</button>
+  `;
+  document.getElementById("btn-sign-out").onclick = async () => {
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY) || sessionStorage.getItem(LEGACY_GOOGLE_TOKEN_KEY) || "";
+    if (token.startsWith("sf1_")) {
+      try {
+        await api.logout();
+      } catch (err) {
+        toast(`Could not securely sign out: ${err.message}`, "error");
+        return;
+      }
+    }
+    clearStoredAccessToken();
+    window.google?.accounts?.id?.disableAutoSelect();
+    window.location.reload();
+  };
+}
+
+function waitForGoogleIdentity() {
+  if (window.google?.accounts?.id) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const script = document.getElementById("google-identity-sdk");
+    const timeout = setTimeout(() => reject(new Error("Google sign-in could not be loaded. Check your connection and reload.")), 10000);
+    script.addEventListener("load", () => {
+      clearTimeout(timeout);
+      if (window.google?.accounts?.id) resolve();
+      else reject(new Error("Google sign-in did not initialize."));
+    }, { once: true });
+    script.addEventListener("error", () => {
+      clearTimeout(timeout);
+      reject(new Error("Google sign-in could not be loaded. Check your connection and reload."));
+    }, { once: true });
+  });
+}
+
 async function init() {
   hydrateIcons();
+  const savedTheme = getSavedTheme();
+  applyTheme(savedTheme || "light", Boolean(savedTheme));
+  initAuthDialog();
 
   document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
     btn.onclick = () => navigate(btn.dataset.view);
@@ -519,44 +1031,83 @@ async function init() {
 
   const sidebar = document.getElementById("sidebar");
   const backdrop = document.getElementById("sidebar-backdrop");
+  const menuButton = document.getElementById("btn-menu");
   document.getElementById("btn-menu").onclick = () => {
     sidebar.classList.add("open");
     backdrop.classList.remove("hidden");
+    menuButton.setAttribute("aria-expanded", "true");
+    menuButton.setAttribute("aria-label", "Close navigation menu");
   };
   backdrop.onclick = () => {
     sidebar.classList.remove("open");
     backdrop.classList.add("hidden");
+    menuButton.setAttribute("aria-expanded", "false");
+    menuButton.setAttribute("aria-label", "Open navigation menu");
+  };
+  const sidebarToggle = document.getElementById("btn-sidebar-toggle");
+  sidebarToggle.onclick = () => {
+    const collapsed = document.querySelector(".app-shell").classList.toggle("sidebar-collapsed");
+    const label = collapsed ? "Show navigation sidebar" : "Hide navigation sidebar";
+    sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
+    sidebarToggle.setAttribute("aria-label", label);
+    sidebarToggle.title = label;
   };
 
   document.getElementById("btn-guide").onclick = () => openGuideModal(false);
 
-  document.getElementById("btn-theme").onclick = async () => {
-    const next = document.body.classList.contains("dark") ? "light" : "dark";
-    applyTheme(next);
-    state.settings.theme = next;
-    try {
-      await api.updateSettings({ theme: next });
-    } catch {
-      // ignore non-critical sync error
-    }
-  };
+  document.querySelectorAll("[data-theme-toggle]").forEach((button) => {
+    button.onclick = toggleTheme;
+  });
   document.getElementById("btn-settings").onclick = openSettingsModal;
+  window.addEventListener("studyflow:auth-expired", () => {
+    clearStoredAccessToken();
+    showSignInScreen();
+    openAuthDialog("login");
+    showAuthMessage("Your sign-in expired. Please sign in again.");
+  });
 
+  showSignInScreen();
+  let config = {};
   try {
-    const data = await api.bootstrap();
-    Object.assign(state, data);
-    applyTheme(state.settings.theme || "light");
-    renderCurrentView();
-
-    if (state.settings.has_seen_guide === "0") {
-      openGuideModal(true);
-    }
+    config = await api.authConfig();
   } catch (err) {
-    document.getElementById("view-root").innerHTML = `
-      <div class="card" style="color:var(--danger);">
-        Failed to load planner data: ${esc(err.message)}
-      </div>
-    `;
+    authSetupMessage = err.message || "Could not load sign-in configuration.";
+    showAuthMessage(authSetupMessage);
+  }
+  passwordRecoveryEnabled = Boolean(config.password_recovery_enabled);
+  googleClientId = String(config.client_id || "");
+  updateEmailAuthNotice();
+
+  if (googleClientId) {
+    try {
+      await waitForGoogleIdentity();
+      window.google.accounts.id.initialize({
+        client_id: googleClientId,
+        callback: async ({ credential }) => handleGoogleCredential(credential),
+      });
+      renderGoogleButton();
+      authSetupMessage = "";
+      showAuthMessage(authSetupMessage);
+    } catch (err) {
+      authSetupMessage = err.message || "Google sign-in could not be initialized.";
+      showAuthMessage(authSetupMessage);
+    }
+  } else if (!authSetupMessage) {
+    authSetupMessage = "Google sign-in is not configured. Set GOOGLE_CLIENT_ID to your Google OAuth Web client ID.";
+    showAuthMessage(authSetupMessage);
+  }
+
+  const authLinkHandled = await handleAuthLink();
+  const savedToken =
+    sessionStorage.getItem(ACCESS_TOKEN_KEY) || sessionStorage.getItem(LEGACY_GOOGLE_TOKEN_KEY);
+  if (!authLinkHandled && savedToken) {
+    setAccessToken(savedToken);
+    try {
+      await loadPlanner();
+      return;
+    } catch {
+      clearStoredAccessToken();
+    }
   }
 }
 
