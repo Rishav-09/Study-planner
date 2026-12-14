@@ -87,6 +87,72 @@ class StudyPlannerAPITests(unittest.TestCase):
         self.assertIn("VALUES (%s, %s) ON CONFLICT DO NOTHING", connection.executed_cursor.query)
         self.assertEqual(len(connection.executed_cursor.params), 2)
 
+    def test_postgres_adapter_batches_queries_in_pipeline_mode(self) -> None:
+        class FakeCursor:
+            rowcount = 0
+
+            def __init__(self, row):
+                self.row = row
+
+            def fetchall(self):
+                return [self.row]
+
+        class FakePipeline:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return None
+
+            def sync(self):
+                self.connection.sync_count += 1
+
+        class FakeConnection:
+            def __init__(self):
+                self.queries = []
+                self.sync_count = 0
+
+            def pipeline(self):
+                return FakePipeline(self)
+
+            def execute(self, query, params=()):
+                self.queries.append((query, params))
+                return FakeCursor({"query": query})
+
+        connection = FakeConnection()
+        adapter = database.PostgresConnection(connection)
+        cursors = adapter.execute_batch([("SELECT 1", ()), ("SELECT 2", ())])
+        result_rows = [cursor.fetchall() for cursor in cursors]
+        adapter.executescript("CREATE TABLE example (id INTEGER); CREATE INDEX example_id ON example(id);")
+
+        self.assertEqual(result_rows, [[{"query": "SELECT 1"}], [{"query": "SELECT 2"}]])
+        self.assertEqual(connection.sync_count, 2)
+        self.assertEqual(len(connection.queries), 4)
+
+    def test_postgres_pool_is_reused_for_the_same_database_url(self) -> None:
+        class FakePool:
+            def __init__(self, **options):
+                self.options = options
+                self.opened = False
+
+            def open(self, wait):
+                self.opened = True
+
+        with (
+            mock.patch.object(database, "_postgres_pool", None),
+            mock.patch.object(database, "_postgres_pool_url", ""),
+        ):
+            pool = database._get_postgres_pool("postgresql://example", FakePool, object())
+            reused_pool = database._get_postgres_pool("postgresql://example", FakePool, object())
+
+        self.assertIs(pool, reused_pool)
+        self.assertTrue(pool.opened)
+        self.assertEqual(pool.options["min_size"], 1)
+        self.assertEqual(pool.options["max_size"], 2)
+
     def test_postgres_adapter_translates_sqlite_schema_and_metadata_queries(self) -> None:
         class FakeCursor:
             rowcount = 0

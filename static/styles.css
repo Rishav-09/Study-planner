@@ -823,6 +823,17 @@ button, input, select, textarea {
   text-align: center;
 }
 
+.auth-dialog-message.is-error {
+  padding: 10px 12px;
+  border: 1px solid var(--danger);
+  border-radius: 10px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 750;
+  text-align: left;
+}
+
 .email-auth-note {
   padding: 9px 10px;
   border: 1px solid rgba(217, 119, 6, 0.28);

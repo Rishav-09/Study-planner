@@ -170,14 +170,23 @@ export function renderTimetable(root, actionsEl, rerender) {
         }
       });
 
+      const timetableDraft = {
+        slots: updatedSlots,
+        cells: [...cellMap.values()],
+      };
+      state.timetable = timetableDraft;
+      state.ui.timetableEditMode = false;
+      rerender();
+
       try {
         const res = await api.saveTimetable(updatedSlots, [...cellMap.values()]);
         state.timetable = res;
-        state.ui.timetableEditMode = false;
         toast("Timetable saved with vibrant colours!", "success");
-        rerender();
       } catch (err) {
+        state.ui.timetableEditMode = true;
         toast(err.message, "error");
+      } finally {
+        rerender();
       }
     };
   }

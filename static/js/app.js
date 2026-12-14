@@ -315,7 +315,7 @@ function openCustomStudyTopicModal() {
 function startTimer() {
   if (timer.running) return;
   timer.running = true;
-  timer.intervalId = setInterval(async () => {
+  timer.intervalId = setInterval(() => {
     if (timer.secondsLeft > 0) {
       timer.secondsLeft -= 1;
       const clock = document.querySelector(".mini-timer-clock");
@@ -324,8 +324,8 @@ function startTimer() {
       stopTimer();
       const mins = Math.max(1, Math.round(timer.totalSeconds / 60));
       timer.secondsLeft = timer.totalSeconds;
-      await logTimerSession(mins);
       renderMiniTimer();
+      void logTimerSession(mins);
     }
   }, 1000);
 }
@@ -334,13 +334,12 @@ async function finishTimer() {
   const elapsedSecs = timer.totalSeconds - timer.secondsLeft;
   stopTimer();
   timer.secondsLeft = timer.totalSeconds;
+  renderMiniTimer();
   if (elapsedSecs < 30) {
     toast("Run the focus timer for at least 30 seconds before finishing a session.", "error");
-    renderMiniTimer();
     return;
   }
-  await logTimerSession(Math.max(1, Math.round(elapsedSecs / 60)));
-  renderMiniTimer();
+  void logTimerSession(Math.max(1, Math.round(elapsedSecs / 60)));
 }
 
 function stopTimer() {
@@ -642,8 +641,12 @@ function openSettingsModal() {
   );
 }
 
-function showAuthMessage(message) {
-  document.getElementById("auth-dialog-message").textContent = message;
+function showAuthMessage(message, type = "") {
+  const notice = document.getElementById("auth-dialog-message");
+  notice.textContent = message;
+  notice.classList.toggle("is-error", type === "error");
+  notice.setAttribute("role", type === "error" ? "alert" : "status");
+  notice.setAttribute("aria-live", type === "error" ? "assertive" : "polite");
 }
 
 function updateEmailAuthNotice() {
@@ -821,6 +824,10 @@ async function handleGoogleCredential(credential) {
     const result = await api.googleLogin({ credential });
     await completeAuthentication(result.token);
   } catch (err) {
+    if (err.code === "account_not_found") {
+      showAuthMessage(err.message, "error");
+      return;
+    }
     if (err.code === "email_account_link_required") {
       pendingGoogleCredential = credential;
       setAuthMode("link-google");

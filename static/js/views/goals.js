@@ -8,7 +8,85 @@ const SCOPES = [
   { key: "monthly", label: "Monthly Goals", desc: "Big milestones & mock targets", accent: "#7c3aed" },
 ];
 
-const pendingGoalUpdates = new Set();
+const pendingGoalUpdates = new Map();
+const confirmedGoalUpdates = new Map();
+const savingGoalUpdates = new Set();
+
+function updateGoalProgress(root) {
+  for (const scopeInfo of SCOPES) {
+    const card = root.querySelector(`[data-goal-scope="${scopeInfo.key}"]`);
+    if (!card) continue;
+    const goals = state.goals.filter((goal) => goal.scope === scopeInfo.key);
+    const doneCount = goals.filter((goal) => goal.completed).length;
+    const pct = goals.length ? Math.round((doneCount / goals.length) * 100) : 0;
+    const count = card.querySelector("[data-goal-count]");
+    const progress = card.querySelector("[data-goal-progress]");
+    if (count) count.textContent = `${doneCount}/${goals.length} (${pct}%)`;
+    if (progress) progress.style.width = `${pct}%`;
+  }
+}
+
+function updateGoalRow(root, goal, completed) {
+  const row = root.querySelector(`.goal-toggle[data-id="${goal.id}"]`)?.closest(".goal-item");
+  if (!row) return;
+  const shouldHide =
+    (state.ui.goalsFilter === "pending" && completed) ||
+    (state.ui.goalsFilter === "done" && !completed);
+  if (shouldHide) {
+    row.remove();
+    const items = root.querySelector(`[data-goal-items="${goal.scope}"]`);
+    if (items && !items.querySelector(".goal-item")) {
+      items.innerHTML = `<div style="padding:20px;text-align:center;font-size:13px;color:var(--text-muted);border:1px dashed var(--border);border-radius:12px;">No goals in this view.</div>`;
+    }
+  } else {
+    row.classList.toggle("done", completed);
+  }
+}
+
+async function saveGoalUpdates(id, root, rerender) {
+  if (savingGoalUpdates.has(id)) return;
+  savingGoalUpdates.add(id);
+  try {
+    while (pendingGoalUpdates.has(id)) {
+      const completed = pendingGoalUpdates.get(id);
+      pendingGoalUpdates.delete(id);
+      if (confirmedGoalUpdates.get(id) === completed) continue;
+
+      const updated = await api.updateGoal(id, { completed });
+      confirmedGoalUpdates.set(id, Boolean(updated.completed));
+      const idx = state.goals.findIndex((goal) => Number(goal.id) === id);
+      if (idx >= 0) {
+        state.goals[idx] = {
+          ...updated,
+          completed: pendingGoalUpdates.has(id) ? pendingGoalUpdates.get(id) : Boolean(updated.completed),
+        };
+      }
+      if (!pendingGoalUpdates.has(id)) {
+        toast(completed ? "Goal achieved! Keep going!" : "Goal reopened", completed ? "success" : "default");
+      }
+      updateGoalProgress(root);
+    }
+  } catch (err) {
+    pendingGoalUpdates.delete(id);
+    const idx = state.goals.findIndex((goal) => Number(goal.id) === id);
+    if (idx >= 0 && confirmedGoalUpdates.has(id)) {
+      state.goals[idx] = { ...state.goals[idx], completed: confirmedGoalUpdates.get(id) };
+    }
+    if (state.ui.goalsFilter === "all") {
+      const goal = state.goals.find((item) => Number(item.id) === id);
+      const checkbox = root.querySelector(`.goal-toggle[data-id="${id}"]`);
+      if (checkbox && goal) checkbox.checked = Boolean(goal.completed);
+      checkbox?.closest(".goal-item")?.classList.toggle("done", Boolean(goal?.completed));
+      updateGoalProgress(root);
+    } else {
+      rerender();
+    }
+    toast(err.message, "error");
+  } finally {
+    savingGoalUpdates.delete(id);
+    if (!pendingGoalUpdates.has(id)) confirmedGoalUpdates.delete(id);
+  }
+}
 
 export function renderGoals(root, actionsEl, rerender) {
   actionsEl.innerHTML = `
@@ -79,7 +157,7 @@ export function renderGoals(root, actionsEl, rerender) {
             (g) => `
           <div class="goal-item ${g.completed ? "done" : ""}">
             <input type="checkbox" class="check-box goal-toggle" data-id="${g.id}" ${g.completed ? "checked" : ""}
-              ${pendingGoalUpdates.has(Number(g.id)) ? "disabled" : ""} />
+            />
             <div class="item-body">
               <div class="item-title">${esc(g.title)}</div>
               <div class="item-meta">
@@ -95,23 +173,23 @@ export function renderGoals(root, actionsEl, rerender) {
       : `<div style="padding:20px;text-align:center;font-size:13px;color:var(--text-muted);border:1px dashed var(--border);border-radius:12px;">No goals in this view.</div>`;
 
     return `
-      <section class="card" style="display:flex;flex-direction:column;gap:12px;">
+      <section class="card" data-goal-scope="${scopeInfo.key}" style="display:flex;flex-direction:column;gap:12px;">
         <div>
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <h3 style="margin:0;font-size:16px;display:flex;align-items:center;gap:8px;">
               <span style="width:10px;height:10px;border-radius:50%;background:${scopeInfo.accent};"></span>
               ${scopeInfo.label}
             </h3>
-            <span class="badge" style="background:var(--surface-2);border:1px solid var(--border);">
+            <span class="badge" data-goal-count style="background:var(--surface-2);border:1px solid var(--border);">
               ${doneCount}/${allInScope.length} (${pct}%)
             </span>
           </div>
           <p style="margin:3px 0 8px;font-size:12px;color:var(--text-muted);">${scopeInfo.desc}</p>
           <div class="progress-track">
-            <div class="progress-fill" style="width:${pct}%;background:${scopeInfo.accent};"></div>
+            <div class="progress-fill" data-goal-progress style="width:${pct}%;background:${scopeInfo.accent};"></div>
           </div>
         </div>
-        <div style="display:flex;flex-direction:column;gap:9px;">
+        <div data-goal-items="${scopeInfo.key}" style="display:flex;flex-direction:column;gap:9px;">
           ${itemsHtml}
         </div>
       </section>
@@ -152,23 +230,13 @@ export function renderGoals(root, actionsEl, rerender) {
       const idx = state.goals.findIndex((g) => Number(g.id) === id);
       if (idx < 0) return;
       const previous = state.goals[idx];
-      state.goals[idx] = { ...previous, completed: cb.checked };
-      pendingGoalUpdates.add(id);
-      rerender();
-
-      try {
-        const updated = await api.updateGoal(id, { completed: cb.checked });
-        const updatedIdx = state.goals.findIndex((g) => Number(g.id) === id);
-        if (updatedIdx >= 0) state.goals[updatedIdx] = updated;
-        toast(cb.checked ? "Goal achieved! Keep going!" : "Goal reopened", cb.checked ? "success" : "default");
-      } catch (err) {
-        const currentIdx = state.goals.findIndex((g) => Number(g.id) === id);
-        if (currentIdx >= 0) state.goals[currentIdx] = previous;
-        toast(err.message, "error");
-      } finally {
-        pendingGoalUpdates.delete(id);
-        rerender();
-      }
+      const completed = cb.checked;
+      if (!confirmedGoalUpdates.has(id)) confirmedGoalUpdates.set(id, Boolean(previous.completed));
+      state.goals[idx] = { ...previous, completed };
+      pendingGoalUpdates.set(id, completed);
+      updateGoalRow(root, state.goals[idx], completed);
+      updateGoalProgress(root);
+      void saveGoalUpdates(id, root, rerender);
     };
   });
 

@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -21,6 +22,11 @@ _ID_TABLES = {
     "timetable_slots",
     "todos",
 }
+_postgres_pool: Any = None
+_postgres_pool_url = ""
+_postgres_pool_lock = threading.Lock()
+_postgres_schemas: set[str] = set()
+_postgres_schemas_lock = threading.Lock()
 
 
 def postgres_enabled() -> bool:
@@ -67,8 +73,10 @@ class PostgresCursor:
 
 
 class PostgresConnection:
-    def __init__(self, connection: Any) -> None:
+    def __init__(self, connection: Any, release: Any = None) -> None:
         self._connection = connection
+        self._release = release
+        self._closed = False
 
     def _execute(self, query: str, params: Iterable[Any] | None = None) -> PostgresCursor:
         statement = query.strip().rstrip(";")
@@ -164,10 +172,31 @@ class PostgresConnection:
         cursor = self._connection.cursor()
         return PostgresCursor(cursor.executemany(statement, params))
 
+    def execute_batch(
+        self, queries: Iterable[tuple[str, Iterable[Any] | None]]
+    ) -> list[PostgresCursor]:
+        queries = list(queries)
+        pipeline_factory = getattr(self._connection, "pipeline", None)
+        if not callable(pipeline_factory):
+            return [self.execute(query, params) for query, params in queries]
+
+        with pipeline_factory() as pipeline:
+            cursors = [self._execute(query, params) for query, params in queries]
+            pipeline.sync()
+        return cursors
+
     def executescript(self, script: str) -> None:
-        for statement in script.split(";"):
-            if statement.strip():
+        statements = [statement for statement in script.split(";") if statement.strip()]
+        pipeline_factory = getattr(self._connection, "pipeline", None)
+        if not callable(pipeline_factory):
+            for statement in statements:
                 self.execute(statement)
+            return
+
+        with pipeline_factory() as pipeline:
+            for statement in statements:
+                self.execute(statement)
+            pipeline.sync()
 
     def commit(self) -> None:
         self._connection.commit()
@@ -176,7 +205,13 @@ class PostgresConnection:
         self._connection.rollback()
 
     def close(self) -> None:
-        self._connection.close()
+        if self._closed:
+            return
+        self._closed = True
+        if self._release:
+            self._release(self._connection)
+        else:
+            self._connection.close()
 
     def __enter__(self) -> PostgresConnection:
         return self
@@ -204,22 +239,50 @@ def connect(path: Path) -> sqlite3.Connection | PostgresConnection:
     try:
         import psycopg
         from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
     except ImportError as exc:
         raise RuntimeError(
-            "DATABASE_URL is configured, but the psycopg PostgreSQL driver is unavailable."
+            "DATABASE_URL is configured, but the psycopg PostgreSQL driver or pool is unavailable."
         ) from exc
 
     schema = schema_for_path(path)
-    connection = psycopg.connect(
-        database_url,
-        connect_timeout=10,
-        prepare_threshold=None,
-        row_factory=dict_row,
-    )
+    pool = _get_postgres_pool(database_url, ConnectionPool, dict_row)
+    connection = pool.getconn(timeout=10)
     try:
-        connection.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+        with _postgres_schemas_lock:
+            if schema not in _postgres_schemas:
+                connection.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+                _postgres_schemas.add(schema)
         connection.execute(f'SET LOCAL search_path TO "{schema}"')
     except Exception:
-        connection.close()
+        connection.rollback()
+        pool.putconn(connection)
         raise
-    return PostgresConnection(connection)
+    return PostgresConnection(connection, pool.putconn)
+
+
+def _get_postgres_pool(database_url: str, pool_type: Any, row_factory: Any) -> Any:
+    global _postgres_pool, _postgres_pool_url
+    with _postgres_pool_lock:
+        if _postgres_pool is None or _postgres_pool_url != database_url:
+            if _postgres_pool is not None:
+                _postgres_pool.close()
+            _postgres_pool = pool_type(
+                conninfo=database_url,
+                min_size=1,
+                max_size=2,
+                max_idle=30,
+                max_lifetime=300,
+                num_workers=1,
+                kwargs={
+                    "connect_timeout": 10,
+                    "prepare_threshold": None,
+                    "row_factory": row_factory,
+                },
+                open=False,
+            )
+            _postgres_pool.open(wait=False)
+            _postgres_pool_url = database_url
+            with _postgres_schemas_lock:
+                _postgres_schemas.clear()
+        return _postgres_pool

@@ -561,35 +561,57 @@ class PlannerHandler(BaseHTTPRequestHandler):
         cutoff = (local_today - timedelta(days=13)).isoformat()
         with db.get_connection(self.db_path) as conn:
             account_started = db.get_account_started_date(conn, local_today)
-            settings = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM settings").fetchall()}
-            subjects = db.rows_to_dicts(conn.execute("SELECT * FROM subjects ORDER BY sort_order, id").fetchall())
-            slots = db.rows_to_dicts(conn.execute("SELECT * FROM timetable_slots ORDER BY sort_order, id").fetchall())
-            cells = db.rows_to_dicts(conn.execute("SELECT * FROM timetable_cells").fetchall())
-            goals = db.rows_to_dicts(conn.execute("SELECT * FROM goals ORDER BY completed ASC, id DESC").fetchall())
-            todos = db.rows_to_dicts(conn.execute("SELECT * FROM todos ORDER BY completed ASC, id DESC").fetchall())
-            folders = db.rows_to_dicts(conn.execute("SELECT * FROM note_folders ORDER BY name COLLATE NOCASE").fetchall())
-            notes = db.rows_to_dicts(
-                conn.execute("SELECT * FROM notes_items ORDER BY updated_at DESC, id DESC").fetchall()
-            )
-            syllabus = db.rows_to_dicts(
-                conn.execute("SELECT * FROM syllabus_topics ORDER BY subject_id, id").fetchall()
-            )
-            sessions = db.rows_to_dicts(
-                conn.execute(
+            bootstrap_queries = [
+                ("SELECT key, value FROM settings", ()),
+                ("SELECT * FROM subjects ORDER BY sort_order, id", ()),
+                ("SELECT * FROM timetable_slots ORDER BY sort_order, id", ()),
+                ("SELECT * FROM timetable_cells", ()),
+                ("SELECT * FROM goals ORDER BY completed ASC, id DESC", ()),
+                ("SELECT * FROM todos ORDER BY completed ASC, id DESC", ()),
+                ("SELECT * FROM note_folders ORDER BY name COLLATE NOCASE", ()),
+                ("SELECT * FROM notes_items ORDER BY updated_at DESC, id DESC", ()),
+                ("SELECT * FROM syllabus_topics ORDER BY subject_id, id", ()),
+                (
                     "SELECT * FROM study_sessions WHERE session_date >= ? ORDER BY session_date ASC, id ASC",
                     (cutoff,),
-                ).fetchall()
-            )
-            mocks = db.rows_to_dicts(
-                conn.execute("SELECT * FROM mock_tests ORDER BY test_date ASC, id ASC").fetchall()
-            )
-            completed_slots = [
-                row["slot_id"]
-                for row in conn.execute(
+                ),
+                ("SELECT * FROM mock_tests ORDER BY test_date ASC, id ASC", ()),
+                (
                     "SELECT slot_id FROM timetable_completions WHERE activity_date = ?",
                     (local_today.isoformat(),),
-                ).fetchall()
+                ),
             ]
+            query_cursors = (
+                conn.execute_batch(bootstrap_queries)
+                if isinstance(conn, database.PostgresConnection)
+                else [conn.execute(query, params) for query, params in bootstrap_queries]
+            )
+            (
+                settings_rows,
+                subject_rows,
+                slot_rows,
+                cell_rows,
+                goal_rows,
+                todo_rows,
+                folder_rows,
+                note_rows,
+                syllabus_rows,
+                session_rows,
+                mock_rows,
+                completed_slot_rows,
+            ) = [cursor.fetchall() for cursor in query_cursors]
+            settings = {row["key"]: row["value"] for row in settings_rows}
+            subjects = db.rows_to_dicts(subject_rows)
+            slots = db.rows_to_dicts(slot_rows)
+            cells = db.rows_to_dicts(cell_rows)
+            goals = db.rows_to_dicts(goal_rows)
+            todos = db.rows_to_dicts(todo_rows)
+            folders = db.rows_to_dicts(folder_rows)
+            notes = db.rows_to_dicts(note_rows)
+            syllabus = db.rows_to_dicts(syllabus_rows)
+            sessions = db.rows_to_dicts(session_rows)
+            mocks = db.rows_to_dicts(mock_rows)
+            completed_slots = [row["slot_id"] for row in completed_slot_rows]
             stats = db.get_study_stats(conn, local_today, account_started)
 
         self._send_json(
@@ -1177,14 +1199,19 @@ class PlannerHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.BAD_REQUEST, "slots and cells must be arrays")
             return
         with db.get_connection(self.db_path) as conn:
+            slot_updates = []
             for idx, s in enumerate(slots):
                 slot_id = s.get("id")
                 label = str(s.get("label", "")).strip()
                 if slot_id and label:
-                    conn.execute(
-                        "UPDATE timetable_slots SET label = ?, sort_order = ? WHERE id = ?",
-                        (label, idx + 1, int(slot_id)),
-                    )
+                    slot_updates.append((label, idx + 1, int(slot_id)))
+            if slot_updates:
+                conn.executemany(
+                    "UPDATE timetable_slots SET label = ?, sort_order = ? WHERE id = ?",
+                    slot_updates,
+                )
+
+            cell_changes = {}
             for cell in cells:
                 slot_id = int(cell["slot_id"])
                 day_index = int(cell["day_index"])
@@ -1192,23 +1219,31 @@ class PlannerHandler(BaseHTTPRequestHandler):
                 subject_id = cell.get("subject_id")
                 subject_id = int(subject_id) if subject_id not in (None, "", 0) else None
                 notes = str(cell.get("notes", ""))
+                key = (slot_id, day_index)
                 if title == "" and subject_id is None and notes == "":
-                    conn.execute(
-                        "DELETE FROM timetable_cells WHERE slot_id = ? AND day_index = ?",
-                        (slot_id, day_index),
-                    )
+                    cell_changes[key] = None
                 else:
-                    conn.execute(
-                        """
-                        INSERT INTO timetable_cells (slot_id, day_index, title, subject_id, notes)
-                        VALUES (?, ?, ?, ?, ?)
-                        ON CONFLICT(slot_id, day_index) DO UPDATE SET
-                            title = excluded.title,
-                            subject_id = excluded.subject_id,
-                            notes = excluded.notes
-                        """,
-                        (slot_id, day_index, title, subject_id, notes),
-                    )
+                    cell_changes[key] = (slot_id, day_index, title, subject_id, notes)
+
+            cell_deletes = [key for key, value in cell_changes.items() if value is None]
+            cell_upserts = [value for value in cell_changes.values() if value is not None]
+            if cell_deletes:
+                conn.executemany(
+                    "DELETE FROM timetable_cells WHERE slot_id = ? AND day_index = ?",
+                    cell_deletes,
+                )
+            if cell_upserts:
+                conn.executemany(
+                    """
+                    INSERT INTO timetable_cells (slot_id, day_index, title, subject_id, notes)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(slot_id, day_index) DO UPDATE SET
+                        title = excluded.title,
+                        subject_id = excluded.subject_id,
+                        notes = excluded.notes
+                    """,
+                    cell_upserts,
+                )
             new_slots = db.rows_to_dicts(
                 conn.execute("SELECT * FROM timetable_slots ORDER BY sort_order, id").fetchall()
             )

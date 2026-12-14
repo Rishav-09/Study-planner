@@ -3,6 +3,8 @@ import { icon } from "../icons.js";
 import { DAYS, daysUntil, esc, getSubject, state, subjectBadge, toast, todayDayIndex, todayIso } from "../state.js";
 
 const pendingTimetableUpdates = new Map();
+let confirmedTimetableSlots = null;
+let savingTimetableUpdates = false;
 
 function formatStudyDuration(minutes) {
   const hours = Math.floor(minutes / 60);
@@ -10,6 +12,61 @@ function formatStudyDuration(minutes) {
   if (hours && remainingMinutes) return `${hours}h ${remainingMinutes}m`;
   if (hours) return `${hours}h`;
   return `${remainingMinutes}m`;
+}
+
+function updateDashboardProgress(root, todayBlocks) {
+  const completedSlots = new Set((state.completedTimetableSlots || []).map(Number));
+  const completedCount = todayBlocks.filter(({ slot }) => completedSlots.has(Number(slot.id))).length;
+  const count = root.querySelector("#dashboard-plan-completed-count");
+  const footerCount = root.querySelector("#dashboard-plan-footer-count");
+  if (count) count.textContent = String(completedCount);
+  if (footerCount) footerCount.textContent = String(completedCount);
+  root.querySelectorAll(".timetable-completion").forEach((checkbox) => {
+    checkbox.checked = completedSlots.has(Number(checkbox.dataset.slotId));
+  });
+}
+
+function updateDashboardStreaks(root) {
+  const focusStreak = Number(state.studyStats?.focus_streak_days || 0);
+  const scheduleStreak = Number(state.studyStats?.schedule_streak_days || 0);
+  const focusCount = root.querySelector("#dashboard-focus-streak-count");
+  const scheduleCount = root.querySelector("#dashboard-schedule-streak-count");
+  if (focusCount) focusCount.textContent = `${focusStreak} ${focusStreak === 1 ? "day" : "days"}`;
+  if (scheduleCount) {
+    scheduleCount.textContent = `${scheduleStreak} ${scheduleStreak === 1 ? "day" : "days"}`;
+  }
+}
+
+async function savePendingTimetableUpdates(root, todayBlocks) {
+  if (savingTimetableUpdates) return;
+  savingTimetableUpdates = true;
+  try {
+    while (pendingTimetableUpdates.size) {
+      const [slotId, completed] = pendingTimetableUpdates.entries().next().value;
+      pendingTimetableUpdates.delete(slotId);
+      if (confirmedTimetableSlots.has(slotId) === completed) continue;
+
+      const result = await api.setTimetableCompletion(slotId, completed);
+      confirmedTimetableSlots = new Set(result.completed_timetable_slots.map(Number));
+      state.studyStats = result.study_stats;
+
+      const visibleSlots = new Set(confirmedTimetableSlots);
+      for (const [pendingId, pendingValue] of pendingTimetableUpdates) {
+        if (pendingValue) visibleSlots.add(pendingId);
+        else visibleSlots.delete(pendingId);
+      }
+      state.completedTimetableSlots = [...visibleSlots];
+      updateDashboardProgress(root, todayBlocks);
+      updateDashboardStreaks(root);
+    }
+  } catch (error) {
+    pendingTimetableUpdates.clear();
+    state.completedTimetableSlots = [...confirmedTimetableSlots];
+    updateDashboardProgress(root, todayBlocks);
+    toast(error.message, "error");
+  } finally {
+    savingTimetableUpdates = false;
+  }
 }
 
 export function renderDashboard(root, actionsEl, rerender, navigate) {
@@ -51,7 +108,6 @@ export function renderDashboard(root, actionsEl, rerender, navigate) {
               <label class="dashboard-plan-check">
                 <input type="checkbox" class="check-box timetable-completion" data-slot-id="${Number(slot.id)}"
                   ${completedSlots.has(Number(slot.id)) ? "checked" : ""}
-                  ${pendingTimetableUpdates.has(Number(slot.id)) ? "disabled" : ""}
                   aria-label="Mark ${esc(cell.title || subject?.name || "study block")} complete" />
                 <span>Done</span>
               </label>
@@ -132,7 +188,7 @@ export function renderDashboard(root, actionsEl, rerender, navigate) {
       </article>
       <article class="dashboard-metric">
         <span>TODAY’S PLAN</span>
-        <strong>${completedBlocks}<i> / ${todayBlocks.length}</i></strong>
+        <strong><span id="dashboard-plan-completed-count">${completedBlocks}</span><i> / ${todayBlocks.length}</i></strong>
         <small>Sessions completed</small>
       </article>
       <article class="dashboard-metric">
@@ -153,7 +209,7 @@ export function renderDashboard(root, actionsEl, rerender, navigate) {
         </div>
         <div class="dashboard-plan-list">${planHtml}</div>
         ${todayBlocks.length
-          ? `<p class="dashboard-plan-footer">${completedBlocks} of ${todayBlocks.length} sessions complete</p>`
+          ? `<p class="dashboard-plan-footer"><span id="dashboard-plan-footer-count">${completedBlocks}</span> of ${todayBlocks.length} sessions complete</p>`
           : ""}
       </section>
 
@@ -168,11 +224,11 @@ export function renderDashboard(root, actionsEl, rerender, navigate) {
         <div class="dashboard-streaks">
           <div class="dashboard-streak">
             <span class="focus-fire-icon" aria-hidden="true">🔥</span>
-            <div><strong>${focusStreak} ${focusStreak === 1 ? "day" : "days"}</strong><small>Focus streak</small></div>
+            <div><strong id="dashboard-focus-streak-count">${focusStreak} ${focusStreak === 1 ? "day" : "days"}</strong><small>Focus streak</small></div>
           </div>
           <div class="dashboard-streak">
             <span class="schedule-fire-icon" aria-hidden="true">🔥</span>
-            <div><strong>${scheduleStreak} ${scheduleStreak === 1 ? "day" : "days"}</strong><small>Plan streak</small></div>
+            <div><strong id="dashboard-schedule-streak-count">${scheduleStreak} ${scheduleStreak === 1 ? "day" : "days"}</strong><small>Plan streak</small></div>
           </div>
         </div>
         <div class="dashboard-history-heading">
@@ -208,32 +264,16 @@ export function renderDashboard(root, actionsEl, rerender, navigate) {
     checkbox.onchange = async () => {
       const slotId = Number(checkbox.dataset.slotId);
       const completed = checkbox.checked;
+      if (!confirmedTimetableSlots) {
+        confirmedTimetableSlots = new Set((state.completedTimetableSlots || []).map(Number));
+      }
       const completedSlots = new Set((state.completedTimetableSlots || []).map(Number));
       if (completed) completedSlots.add(slotId);
       else completedSlots.delete(slotId);
       state.completedTimetableSlots = [...completedSlots];
       pendingTimetableUpdates.set(slotId, completed);
-      rerender();
-
-      try {
-        const result = await api.setTimetableCompletion(slotId, completed);
-        const savedSlots = new Set(result.completed_timetable_slots.map(Number));
-        for (const [pendingId, pendingValue] of pendingTimetableUpdates) {
-          if (pendingValue) savedSlots.add(pendingId);
-          else savedSlots.delete(pendingId);
-        }
-        state.completedTimetableSlots = [...savedSlots];
-        state.studyStats = result.study_stats;
-      } catch (error) {
-        const savedSlots = new Set((state.completedTimetableSlots || []).map(Number));
-        if (completed) savedSlots.delete(slotId);
-        else savedSlots.add(slotId);
-        state.completedTimetableSlots = [...savedSlots];
-        toast(error.message, "error");
-      } finally {
-        pendingTimetableUpdates.delete(slotId);
-        rerender();
-      }
+      updateDashboardProgress(root, todayBlocks);
+      void savePendingTimetableUpdates(root, todayBlocks);
     };
   });
 }
