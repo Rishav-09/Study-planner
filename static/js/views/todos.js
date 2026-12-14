@@ -8,6 +8,8 @@ const PRIO_STYLE = {
   low: { bg: "#d1fae5", color: "#059669", label: "Low" },
 };
 
+const pendingTodoUpdates = new Set();
+
 export function renderTodos(root, actionsEl, rerender) {
   const completedCount = state.todos.filter((t) => t.completed).length;
 
@@ -57,7 +59,8 @@ export function renderTodos(root, actionsEl, rerender) {
           const p = PRIO_STYLE[t.priority] || PRIO_STYLE.medium;
           return `
           <div class="todo-item ${t.completed ? "done" : ""}">
-            <input type="checkbox" class="check-box todo-toggle" data-id="${t.id}" ${t.completed ? "checked" : ""} />
+            <input type="checkbox" class="check-box todo-toggle" data-id="${t.id}" ${t.completed ? "checked" : ""}
+              ${pendingTodoUpdates.has(Number(t.id)) ? "disabled" : ""} />
             <div class="item-body">
               <div class="item-title">${esc(t.title)}</div>
               <div class="item-meta">
@@ -119,13 +122,24 @@ export function renderTodos(root, actionsEl, rerender) {
   root.querySelectorAll(".todo-toggle").forEach((cb) => {
     cb.onchange = async () => {
       const id = Number(cb.dataset.id);
+      const idx = state.todos.findIndex((t) => Number(t.id) === id);
+      if (idx < 0) return;
+      const previous = state.todos[idx];
+      state.todos[idx] = { ...previous, completed: cb.checked };
+      pendingTodoUpdates.add(id);
+      rerender();
+
       try {
         const updated = await api.updateTodo(id, { completed: cb.checked });
-        const idx = state.todos.findIndex((t) => Number(t.id) === id);
-        if (idx >= 0) state.todos[idx] = updated;
-        rerender();
+        const updatedIdx = state.todos.findIndex((t) => Number(t.id) === id);
+        if (updatedIdx >= 0) state.todos[updatedIdx] = updated;
       } catch (err) {
+        const currentIdx = state.todos.findIndex((t) => Number(t.id) === id);
+        if (currentIdx >= 0) state.todos[currentIdx] = previous;
         toast(err.message, "error");
+      } finally {
+        pendingTodoUpdates.delete(id);
+        rerender();
       }
     };
   });

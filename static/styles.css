@@ -762,6 +762,34 @@ button, input, select, textarea {
   font-size: 12px;
 }
 
+.password-input-control {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.password-input-control .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.password-visibility-toggle {
+  min-width: 58px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-weight: 750;
+  cursor: pointer;
+}
+
+.password-visibility-toggle:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
 .auth-submit {
   width: 100%;
   justify-content: center;

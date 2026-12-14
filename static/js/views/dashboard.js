@@ -2,6 +2,8 @@ import { api } from "../api.js";
 import { icon } from "../icons.js";
 import { DAYS, daysUntil, esc, getSubject, state, subjectBadge, toast, todayDayIndex, todayIso } from "../state.js";
 
+const pendingTimetableUpdates = new Map();
+
 function formatStudyDuration(minutes) {
   const hours = Math.floor(minutes / 60);
   const remainingMinutes = minutes % 60;
@@ -49,6 +51,7 @@ export function renderDashboard(root, actionsEl, rerender, navigate) {
               <label class="dashboard-plan-check">
                 <input type="checkbox" class="check-box timetable-completion" data-slot-id="${Number(slot.id)}"
                   ${completedSlots.has(Number(slot.id)) ? "checked" : ""}
+                  ${pendingTimetableUpdates.has(Number(slot.id)) ? "disabled" : ""}
                   aria-label="Mark ${esc(cell.title || subject?.name || "study block")} complete" />
                 <span>Done</span>
               </label>
@@ -203,13 +206,32 @@ export function renderDashboard(root, actionsEl, rerender, navigate) {
 
   root.querySelectorAll(".timetable-completion").forEach((checkbox) => {
     checkbox.onchange = async () => {
+      const slotId = Number(checkbox.dataset.slotId);
+      const completed = checkbox.checked;
+      const completedSlots = new Set((state.completedTimetableSlots || []).map(Number));
+      if (completed) completedSlots.add(slotId);
+      else completedSlots.delete(slotId);
+      state.completedTimetableSlots = [...completedSlots];
+      pendingTimetableUpdates.set(slotId, completed);
+      rerender();
+
       try {
-        const result = await api.setTimetableCompletion(Number(checkbox.dataset.slotId), checkbox.checked);
-        state.completedTimetableSlots = result.completed_timetable_slots;
+        const result = await api.setTimetableCompletion(slotId, completed);
+        const savedSlots = new Set(result.completed_timetable_slots.map(Number));
+        for (const [pendingId, pendingValue] of pendingTimetableUpdates) {
+          if (pendingValue) savedSlots.add(pendingId);
+          else savedSlots.delete(pendingId);
+        }
+        state.completedTimetableSlots = [...savedSlots];
         state.studyStats = result.study_stats;
-        rerender();
       } catch (error) {
+        const savedSlots = new Set((state.completedTimetableSlots || []).map(Number));
+        if (completed) savedSlots.delete(slotId);
+        else savedSlots.add(slotId);
+        state.completedTimetableSlots = [...savedSlots];
         toast(error.message, "error");
+      } finally {
+        pendingTimetableUpdates.delete(slotId);
         rerender();
       }
     };

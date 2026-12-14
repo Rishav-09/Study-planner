@@ -112,7 +112,7 @@
             <h2>Start small. <em>Adjust as you go.</em></h2>
           </div>
           <div class="landing-how-steps">
-            <div><span>01</span><p><strong>Make your account</strong><br />Use Google or email to keep your planner saved to you.</p></div>
+            <div><span>01</span><p><strong>Make your account</strong><br />Create an account with your email and a password; link Google later from the log-in screen if you want.</p></div>
             <div><span>02</span><p><strong>Set up only what you need</strong><br />Add your own subjects, a few study blocks, and one useful goal.</p></div>
             <div><span>03</span><p><strong>Come back to the next step</strong><br />Use the focus timer, check off a block, and let the rest wait.</p></div>
           </div>
@@ -153,7 +153,12 @@
 
       <form id="email-login-form" class="auth-form">
         <label>Email address<input class="input" type="email" name="email" autocomplete="email" required maxlength="254" /></label>
-        <label>StudyFlow password<input class="input" type="password" name="password" autocomplete="current-password" required maxlength="128" /></label>
+        <label>StudyFlow password
+          <span class="password-input-control">
+            <input class="input" type="password" name="password" autocomplete="current-password" required maxlength="128" />
+            <button class="password-visibility-toggle" type="button" data-password-toggle aria-label="Show password" aria-pressed="false">Show</button>
+          </span>
+        </label>
         <button class="btn btn-primary auth-submit" type="submit">Log in</button>
         <button class="auth-text-button" type="button" data-auth-mode="forgot">Forgot your password?</button>
       </form>
@@ -161,15 +166,30 @@
       <form id="email-signup-form" class="auth-form hidden">
         <label>Your name<input class="input" type="text" name="name" autocomplete="name" required maxlength="100" /></label>
         <label>Email address<input class="input" type="email" name="email" autocomplete="email" required maxlength="254" /></label>
-        <label>Create a StudyFlow password<input class="input" type="password" name="password" autocomplete="new-password" required minlength="12" maxlength="128" /></label>
-        <label>Confirm StudyFlow password<input class="input" type="password" name="confirm_password" autocomplete="new-password" required minlength="12" maxlength="128" /></label>
+        <label>Create a StudyFlow password
+          <span class="password-input-control">
+            <input class="input" type="password" name="password" autocomplete="new-password" required minlength="12" maxlength="128" />
+            <button class="password-visibility-toggle" type="button" data-password-toggle aria-label="Show password" aria-pressed="false">Show</button>
+          </span>
+        </label>
+        <label>Confirm StudyFlow password
+          <span class="password-input-control">
+            <input class="input" type="password" name="confirm_password" autocomplete="new-password" required minlength="12" maxlength="128" />
+            <button class="password-visibility-toggle" type="button" data-password-toggle aria-label="Show password" aria-pressed="false">Show</button>
+          </span>
+        </label>
         <p id="email-signup-hint" class="auth-form-hint">Use at least 12 characters. Your account opens as soon as you sign up.</p>
         <button class="btn btn-primary auth-submit" type="submit">Create account</button>
       </form>
 
       <form id="link-google-form" class="auth-form hidden">
         <p class="auth-form-hint">To use the same planner with Google and email, confirm your StudyFlow password once. This protects your planner from someone claiming your email address.</p>
-        <label>StudyFlow password<input class="input" type="password" name="password" autocomplete="current-password" required maxlength="128" /></label>
+        <label>StudyFlow password
+          <span class="password-input-control">
+            <input class="input" type="password" name="password" autocomplete="current-password" required maxlength="128" />
+            <button class="password-visibility-toggle" type="button" data-password-toggle aria-label="Show password" aria-pressed="false">Show</button>
+          </span>
+        </label>
         <button class="btn btn-primary auth-submit" type="submit">Link Google and continue</button>
       </form>
 
@@ -181,8 +201,18 @@
       </form>
 
       <form id="reset-password-form" class="auth-form hidden">
-        <label>New StudyFlow password<input class="input" type="password" name="password" autocomplete="new-password" required minlength="12" maxlength="128" /></label>
-        <label>Confirm StudyFlow password<input class="input" type="password" name="confirm_password" autocomplete="new-password" required minlength="12" maxlength="128" /></label>
+        <label>New StudyFlow password
+          <span class="password-input-control">
+            <input class="input" type="password" name="password" autocomplete="new-password" required minlength="12" maxlength="128" />
+            <button class="password-visibility-toggle" type="button" data-password-toggle aria-label="Show password" aria-pressed="false">Show</button>
+          </span>
+        </label>
+        <label>Confirm StudyFlow password
+          <span class="password-input-control">
+            <input class="input" type="password" name="confirm_password" autocomplete="new-password" required minlength="12" maxlength="128" />
+            <button class="password-visibility-toggle" type="button" data-password-toggle aria-label="Show password" aria-pressed="false">Show</button>
+          </span>
+        </label>
         <p class="auth-form-hint">Use at least 12 characters. This will sign out other active sessions.</p>
         <button class="btn btn-primary auth-submit" type="submit">Save new password</button>
       </form>

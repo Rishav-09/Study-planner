@@ -6,7 +6,7 @@ See [GUIDE.md](GUIDE.md) for a complete feature walkthrough (also available insi
 
 ## Key Features
 
-- **Secure Account Access**: Google sign-in or immediate email/StudyFlow-password sign-up, expiring password-reset links, and safe account linking to share one planner across both sign-in methods.
+- **Secure Account Access**: Email/StudyFlow-password sign-up, Google sign-in for linked accounts, expiring password-reset links, and safe account linking to share one planner across both sign-in methods.
 - **Custom Branding & Starter Templates**: Rename your workspace & target goal anytime, or switch between *General Study*, *Competitive Exams*, *Tech & Placement Prep*, and *Blank Custom Slate* templates.
 - **Colourful Timetable Grid**: Edit mode with a custom **Time Slot Picker** (no native browser popups), subject colours, and vibrant View mode with today's column highlighted.
 - **3-Tier Goals Tracker**: Daily, Weekly, and Monthly goals with checkboxes, progress bars, and subject tags.
@@ -55,6 +55,8 @@ If Google says the app is in testing, add each allowed Google account under **Go
 ### Google sign-in setup
 
 Set `GOOGLE_CLIENT_ID` to your Google OAuth 2.0 **Web application client ID** in the local `.env` file and in the hosted server's environment. On Render, set it in the service's **Environment** settings; on Vercel, set it under **Project Settings → Environment Variables** (`.env` is not deployed). Do not use an API key or client secret. In Google Cloud Console, add each exact app origin to that client's **Authorized JavaScript origins** (for local use, add `http://localhost:8000` and `http://127.0.0.1:8000` if you use both). Hosted deployments must use HTTPS and authorize the deployed origin as well. If Google reports that the origin is not allowed, the client ID or authorized-origin list does not match the URL you are visiting. Google sign-in from another device on the local network also requires a trusted HTTPS origin; the HTTP LAN URL is not sufficient.
+
+Create new accounts with an email address and a StudyFlow password. Google appears on the **Log in** screen, not normal sign-up. The first time an existing password account uses Google, confirm its StudyFlow password once to link the verified Google identity; later Google sign-ins open that same planner. Google sign-in does not create a new account. Existing Google-linked accounts remain usable.
 
 For local Windows use, add `GOOGLE_CLIENT_ID=your-web-client-id.apps.googleusercontent.com` to `.env`, save it, stop the running server, then start StudyFlow again with `.\start_studyflow.ps1`. The launcher clears inherited values for this setting so the saved `.env` value is the one the app uses. The sign-in dialog reports when the setting is missing.
 

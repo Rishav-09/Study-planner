@@ -48,6 +48,10 @@ class GoogleEmailLinkRequired(Exception):
     """Raised when Google and password credentials must be linked explicitly."""
 
 
+class GoogleAccountNotFoundError(ValueError):
+    """Raised when Google sign-in is attempted before an account is created."""
+
+
 def _connect(path: Path) -> sqlite3.Connection | database.PostgresConnection:
     return database.connect(path)
 
@@ -319,7 +323,8 @@ def revoke_session(token: str, path: Path = DEFAULT_AUTH_DB_PATH) -> None:
 
 
 def resolve_google_identity(
-    profile: dict[str, Any], path: Path = DEFAULT_AUTH_DB_PATH
+    profile: dict[str, Any],
+    path: Path = DEFAULT_AUTH_DB_PATH,
 ) -> str:
     email = normalize_email(str(profile.get("email", "")))
     if profile.get("email_verified") is not True:
@@ -349,6 +354,11 @@ def resolve_google_identity(
         google_email_identity = conn.execute(
             "SELECT subject FROM google_identities WHERE email = ? LIMIT 1", (email,)
         ).fetchone()
+        if not email_account and not google_email_identity:
+            raise GoogleAccountNotFoundError(
+                "No StudyFlow account is linked to this Google account. "
+                "Create an account with your email and a password first."
+            )
         if email_account and google_email_identity and email_account["subject"] != google_email_identity["subject"]:
             raise ValueError("This Google account is already connected to a different study space.")
         subject = (

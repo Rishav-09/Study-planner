@@ -251,6 +251,8 @@ class StudyPlannerAPITests(unittest.TestCase):
         self.auth_db_path = tmp_path / "test_auth.db"
         self.uploads_dir = tmp_path / "uploads"
         db.init_db(self.db_path)
+        auth.init_auth_db(self.auth_db_path)
+        self._seed_google_identity("test-user", "test-user-google@example.test")
 
         class TestHandler(server.PlannerHandler):
             db_path = self.db_path
@@ -273,6 +275,20 @@ class StudyPlannerAPITests(unittest.TestCase):
         TestHandler.server_port = self.port
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
+
+    def _seed_google_identity(self, google_sub: str, email: str) -> None:
+        conn = database.connect(self.auth_db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO google_identities (google_sub, email, subject, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (google_sub, email, google_sub, "2026-01-01T00:00:00"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
     def tearDown(self) -> None:
         self.httpd.shutdown()
@@ -464,7 +480,29 @@ class StudyPlannerAPITests(unittest.TestCase):
         )
         self.assertEqual(password_boot["settings"]["workspace_title"], "One Shared Planner")
 
+    def test_google_login_requires_an_existing_account(self) -> None:
+        status, response = self._req(
+            "POST",
+            "/api/auth/google-login",
+            {"credential": "new-google-user"},
+            token="",
+        )
+
+        self.assertEqual(status, 409)
+        self.assertEqual(response["code"], "account_not_found")
+        self.assertIn("Create an account with your email and a password first", response["error"])
+        conn = database.connect(self.auth_db_path)
+        try:
+            identity = conn.execute(
+                "SELECT 1 FROM google_identities WHERE google_sub = ?",
+                ("new-google-user",),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNone(identity)
+
     def test_google_planner_can_add_password_signin(self) -> None:
+        self._seed_google_identity("google-first", "google-first@example.test")
         status, google_login = self._req(
             "POST",
             "/api/auth/google-login",
@@ -855,6 +893,7 @@ class StudyPlannerAPITests(unittest.TestCase):
     def test_google_accounts_have_separate_planner_data(self) -> None:
         _, subject = self._req("POST", "/api/subjects", {"name": "Private Subject", "color": "#123456"})
 
+        self._seed_google_identity("other-user", "other-user@example.test")
         _, other_account = self._req("GET", "/api/bootstrap", token="other-user")
         self.assertFalse(any(item["name"] == "Private Subject" for item in other_account["subjects"]))
 

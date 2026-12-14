@@ -8,6 +8,8 @@ const SCOPES = [
   { key: "monthly", label: "Monthly Goals", desc: "Big milestones & mock targets", accent: "#7c3aed" },
 ];
 
+const pendingGoalUpdates = new Set();
+
 export function renderGoals(root, actionsEl, rerender) {
   actionsEl.innerHTML = `
     <div class="tab-pills">
@@ -76,7 +78,8 @@ export function renderGoals(root, actionsEl, rerender) {
           .map(
             (g) => `
           <div class="goal-item ${g.completed ? "done" : ""}">
-            <input type="checkbox" class="check-box goal-toggle" data-id="${g.id}" ${g.completed ? "checked" : ""} />
+            <input type="checkbox" class="check-box goal-toggle" data-id="${g.id}" ${g.completed ? "checked" : ""}
+              ${pendingGoalUpdates.has(Number(g.id)) ? "disabled" : ""} />
             <div class="item-body">
               <div class="item-title">${esc(g.title)}</div>
               <div class="item-meta">
@@ -146,14 +149,25 @@ export function renderGoals(root, actionsEl, rerender) {
   root.querySelectorAll(".goal-toggle").forEach((cb) => {
     cb.onchange = async () => {
       const id = Number(cb.dataset.id);
+      const idx = state.goals.findIndex((g) => Number(g.id) === id);
+      if (idx < 0) return;
+      const previous = state.goals[idx];
+      state.goals[idx] = { ...previous, completed: cb.checked };
+      pendingGoalUpdates.add(id);
+      rerender();
+
       try {
         const updated = await api.updateGoal(id, { completed: cb.checked });
-        const idx = state.goals.findIndex((g) => Number(g.id) === id);
-        if (idx >= 0) state.goals[idx] = updated;
+        const updatedIdx = state.goals.findIndex((g) => Number(g.id) === id);
+        if (updatedIdx >= 0) state.goals[updatedIdx] = updated;
         toast(cb.checked ? "Goal achieved! Keep going!" : "Goal reopened", cb.checked ? "success" : "default");
-        rerender();
       } catch (err) {
+        const currentIdx = state.goals.findIndex((g) => Number(g.id) === id);
+        if (currentIdx >= 0) state.goals[currentIdx] = previous;
         toast(err.message, "error");
+      } finally {
+        pendingGoalUpdates.delete(id);
+        rerender();
       }
     };
   });

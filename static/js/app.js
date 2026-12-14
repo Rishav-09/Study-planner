@@ -693,7 +693,7 @@ function setAuthMode(mode) {
   }
   const showTabs = mode === "login" || mode === "signup";
   document.getElementById("auth-tabs").classList.toggle("hidden", !showTabs);
-  const showProviders = showTabs || mode === "link-email-password";
+  const showProviders = mode === "login" || mode === "link-email-password";
   document.getElementById("auth-provider-options").classList.toggle("hidden", !showProviders);
   const signupHint = document.getElementById("email-signup-hint");
   signupHint.textContent =
@@ -709,7 +709,9 @@ function setAuthMode(mode) {
     tab.setAttribute("aria-selected", String(active));
   });
   updateEmailAuthNotice();
-  showAuthMessage(authSetupMessage);
+  showAuthMessage(
+    mode === "signup" ? "New accounts start with email and a password." : authSetupMessage
+  );
   renderGoogleButton();
 }
 
@@ -801,6 +803,7 @@ async function handleGoogleCredential(credential) {
       return;
     }
     try {
+      showAuthMessage("Checking your Google account…");
       const result = await api.linkEmailPassword({
         ...pendingPasswordLink,
         credential,
@@ -814,6 +817,7 @@ async function handleGoogleCredential(credential) {
   }
 
   try {
+    showAuthMessage("Checking your Google account…");
     const result = await api.googleLogin({ credential });
     await completeAuthentication(result.token);
   } catch (err) {
@@ -848,6 +852,17 @@ function initAuthDialog() {
   });
   document.querySelectorAll("[data-auth-mode]").forEach((button) => {
     button.onclick = () => setAuthMode(button.dataset.authMode);
+  });
+  document.querySelectorAll("[data-password-toggle]").forEach((button) => {
+    button.onclick = () => {
+      const input = button.closest(".password-input-control")?.querySelector("input");
+      if (!input) return;
+      const visible = input.type === "password";
+      input.type = visible ? "text" : "password";
+      button.textContent = visible ? "Hide" : "Show";
+      button.setAttribute("aria-label", `${visible ? "Hide" : "Show"} password`);
+      button.setAttribute("aria-pressed", String(visible));
+    };
   });
   window.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeAuthDialog();

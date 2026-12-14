@@ -371,6 +371,9 @@ class PlannerHandler(BaseHTTPRequestHandler):
             try:
                 profile = self._verify_id_token(token, client_id)
                 profile["sub"] = auth.resolve_google_identity(profile, self.auth_db_path)
+            except auth.GoogleAccountNotFoundError as exc:
+                self._send_error_json(HTTPStatus.UNAUTHORIZED, str(exc), "account_not_found")
+                return False
             except auth.GoogleEmailLinkRequired as exc:
                 self._send_error_json(
                     HTTPStatus.CONFLICT,
@@ -833,6 +836,13 @@ class PlannerHandler(BaseHTTPRequestHandler):
                     HTTPStatus.CONFLICT,
                     str(exc),
                     "email_account_link_required",
+                )
+                return
+            except auth.GoogleAccountNotFoundError as exc:
+                self._send_error_json(
+                    HTTPStatus.CONFLICT,
+                    str(exc),
+                    "account_not_found",
                 )
                 return
             except auth.EmailAccountExistsError as exc:
