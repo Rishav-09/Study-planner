@@ -161,7 +161,8 @@ class PostgresConnection:
         statement = statement.replace("%", "%%").replace("?", "%s")
         if ignored_insert:
             statement += " ON CONFLICT DO NOTHING"
-        return PostgresCursor(self._connection.executemany(statement, params))
+        cursor = self._connection.cursor()
+        return PostgresCursor(cursor.executemany(statement, params))
 
     def executescript(self, script: str) -> None:
         for statement in script.split(";"):

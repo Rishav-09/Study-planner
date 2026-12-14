@@ -60,6 +60,33 @@ class StudyPlannerAPITests(unittest.TestCase):
         self.assertEqual(cursor.lastrowid, 42)
         self.assertEqual(cursor.fetchone(), {"id": 42})
 
+    def test_postgres_adapter_executemany_uses_cursor_api(self) -> None:
+        class FakeCursor:
+            rowcount = 2
+
+            def executemany(self, query, params):
+                self.query = query
+                self.params = list(params)
+                return self
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.executed_cursor = FakeCursor()
+
+            def cursor(self):
+                return self.executed_cursor
+
+        connection = FakeConnection()
+        result = database.PostgresConnection(connection).executemany(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+            [("theme", "light"), ("exam_name", "My Goal")],
+        )
+
+        self.assertEqual(result.rowcount, 2)
+        self.assertIn("INSERT INTO settings", connection.executed_cursor.query)
+        self.assertIn("VALUES (%s, %s) ON CONFLICT DO NOTHING", connection.executed_cursor.query)
+        self.assertEqual(len(connection.executed_cursor.params), 2)
+
     def test_postgres_adapter_translates_sqlite_schema_and_metadata_queries(self) -> None:
         class FakeCursor:
             rowcount = 0
