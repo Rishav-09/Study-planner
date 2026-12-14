@@ -125,6 +125,29 @@ export function renderDashboard(root, actionsEl, rerender, navigate) {
   const focusStreak = Number(state.studyStats?.focus_streak_days || 0);
   const scheduleStreak = Number(state.studyStats?.schedule_streak_days || 0);
   const studyHistory = [...(state.studyStats?.study_history || [])].sort((a, b) => b.date.localeCompare(a.date));
+  const pendingTodos = state.todos.filter((todo) => !todo.completed);
+  const todoPreview = pendingTodos.slice(0, 4);
+  const todoPreviewHtml = todoPreview.length
+    ? todoPreview
+        .map((todo) => {
+          const value = String(todo.priority || "medium").toLowerCase();
+          const priority = ["high", "medium", "low"].includes(value) ? value : "medium";
+          const metadata = [
+            `${priority} priority`,
+            todo.due_date ? `Due ${todo.due_date}` : "",
+          ].filter(Boolean);
+          return `
+            <li class="dashboard-todo-row">
+              <span class="dashboard-todo-priority ${esc(priority)}">${esc(priority)}</span>
+              <div class="dashboard-todo-copy">
+                <strong>${esc(todo.title)}</strong>
+                <small>${esc(metadata.join(" · "))}</small>
+              </div>
+            </li>
+          `;
+        })
+        .join("")
+    : `<li class="dashboard-todo-empty">${state.todos.length ? "You’re all caught up. Nice work." : "No tasks yet. Add a to-do to get started."}</li>`;
   const visibleHistory = state.ui.studyHistoryExpanded ? studyHistory : studyHistory.slice(0, 7);
   const historyMaxMinutes = Math.max(1, ...visibleHistory.map((entry) => Number(entry.duration_minutes || 0)));
   const historyMinutes = visibleHistory.reduce(
@@ -240,6 +263,19 @@ export function renderDashboard(root, actionsEl, rerender, navigate) {
           ? `<button class="btn btn-ghost btn-sm study-history-more" id="study-history-toggle" type="button">${state.ui.studyHistoryExpanded ? "Show recent days" : `See full history · ${studyHistory.length} days`}</button>`
           : ""}
       </section>
+
+      <section class="card dashboard-todo-card">
+        <div class="card-header">
+          <div>
+            <p class="dashboard-section-eyebrow">YOUR NEXT STEPS</p>
+            <h2 class="card-title">To-do list</h2>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="dashboard-view-todos" type="button">
+            ${pendingTodos.length ? `View all · ${pendingTodos.length}` : "Manage tasks"}
+          </button>
+        </div>
+        <ul class="dashboard-todo-list">${todoPreviewHtml}</ul>
+      </section>
     </section>
 
     <nav class="dashboard-shortcuts" aria-label="Study tools">
@@ -251,6 +287,7 @@ export function renderDashboard(root, actionsEl, rerender, navigate) {
 
   document.getElementById("dashboard-add-goal").onclick = () => navigate("goals");
   document.getElementById("dashboard-edit-plan").onclick = () => navigate("timetable");
+  document.getElementById("dashboard-view-todos").onclick = () => navigate("todos");
   document.getElementById("dashboard-add-schedule")?.addEventListener("click", () => navigate("timetable"));
   root.querySelectorAll("[data-shortcut]").forEach((button) => {
     button.onclick = () => navigate(button.dataset.shortcut);
